@@ -647,6 +647,7 @@ fn model_create(
         prompt: prompt.map(str::to_string),
         max_context_chars,
         max_tokens,
+        custom_headers: None,
         set_default,
     };
     presets::create(input)?;

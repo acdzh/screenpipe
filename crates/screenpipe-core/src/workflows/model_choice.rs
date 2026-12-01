@@ -35,6 +35,7 @@ fn read_provider(base: &Path) -> Result<ResolvedPreset> {
                             | "openai-chatgpt"
                             | "anthropic"
                             | "custom"
+                            | "opencode-go"
                             | "ollama"
                     )
                 )
@@ -58,6 +59,7 @@ fn read_provider(base: &Path) -> Result<ResolvedPreset> {
         prompt: None,
         executor: None,
         executor_config: None,
+        custom_headers: None,
     })
 }
 

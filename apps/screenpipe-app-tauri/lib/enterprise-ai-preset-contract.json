@@ -5,6 +5,7 @@
     "anthropic",
     "native-ollama",
     "custom",
+    "opencode-go",
     "screenpipe-cloud"
   ],
   "keyless_providers": [

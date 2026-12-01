@@ -1689,6 +1689,7 @@ export function usePiForegroundEvents({
                     apiKey: providerConfig.apiKey,
                     maxTokens: providerConfig.maxTokens,
                     maxContextChars: providerConfig.maxContextChars ?? null,
+                    customHeaders: providerConfig.customHeaders ?? null,
                     systemPrompt: providerConfig.systemPrompt,
                     token: settings.user?.token ?? null,
                   };

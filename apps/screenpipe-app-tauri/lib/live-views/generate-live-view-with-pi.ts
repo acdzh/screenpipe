@@ -441,6 +441,7 @@ function providerConfig(preset: AIPreset): PiProviderConfig {
     url: preset.url || "",
     model: preset.model || "",
     apiKey: preset.apiKey || null,
+    customHeaders: preset.customHeaders ?? null,
     // Respect small/local-model limits instead of silently forcing 2k output
     // tokens, which can exceed the model context before egress even starts.
     maxTokens: Math.max(64, Math.min(effectivePreset.maxTokens ?? 4_096, 8_192)),

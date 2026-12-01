@@ -189,6 +189,7 @@ function buildProviderConfig(preset: AIPreset): PiProviderConfig {
     model: preset.model || (isAcp ? preset.acpAgent?.id : "") || "",
     apiKey: ("apiKey" in preset ? (preset.apiKey as string) : null) || null,
     maxContextChars: preset.maxContextChars,
+    customHeaders: preset.customHeaders ?? null,
     systemPrompt: null,
   };
 }

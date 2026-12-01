@@ -3226,8 +3226,8 @@ export const MAX_SCREENSHOT_FRAME_RATE = 2147483647 as const;
 
 /** user-defined types **/
 
-export type AIPreset = { id: string; prompt: string; provider: AIProviderType; acpAgent?: AcpAgentPresetConfig | null; url?: string; model?: string; defaultPreset: boolean; enterpriseManaged?: boolean; apiKey: string | null; maxContextChars: number; maxTokens?: number }
-export type AIProviderType = "openai" | "openai-chatgpt" | "native-ollama" | "custom" | "screenpipe-cloud" | "acp" | "pi" | "anthropic"
+export type AIPreset = { id: string; prompt: string; provider: AIProviderType; acpAgent?: AcpAgentPresetConfig | null; url?: string; model?: string; defaultPreset: boolean; enterpriseManaged?: boolean; apiKey: string | null; maxContextChars: number; maxTokens?: number; customHeaders?: { [key in string]: string } | null }
+export type AIProviderType = "openai" | "openai-chatgpt" | "native-ollama" | "custom" | "screenpipe-cloud" | "acp" | "pi" | "opencode-go" | "anthropic"
 export type AcpAgentConfig = {
 /**
  * Registry id (for example `codex-acp`) or `custom`.
@@ -3656,7 +3656,14 @@ resumeSessionId?: string | null;
  * allow option instead of stranding the run on a prompt nobody can see,
  * and chat control is disabled. Ignored by the native Pi backend.
  */
-unattended?: boolean }
+unattended?: boolean;
+/**
+ * Extra HTTP headers for the provider, from the AI preset. Values may
+ * contain `${session_id}`, expanded per chat session. Managed headers
+ * (e.g. `x-opencode-session` for `opencode-go`) are merged in by
+ * `resolve_provider_headers` in screenpipe-core.
+ */
+customHeaders?: { [key in string]: string } | null }
 /**
  * A user prompt that's been enqueued but not yet written to Pi's stdin.
  * Surfaced to the UI so the chat can render "queued" cards while a prior

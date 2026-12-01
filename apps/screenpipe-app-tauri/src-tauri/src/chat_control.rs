@@ -115,6 +115,7 @@ fn provider_config_for_chat(
             // Chat is the attended surface: its approval cards are visible, so
             // the runtime must keep asking rather than deciding for the user.
             unattended: false,
+            custom_headers: preset.custom_headers.clone(),
         },
         token,
     ))

@@ -17,6 +17,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use super::store_file::{read_store, write_store};
 
@@ -33,6 +34,10 @@ pub enum Provider {
     NativeOllama,
     Custom,
     ScreenpipeCloud,
+    /// OpenCode Go: OpenAI-compatible gateway at a fixed base URL. Requires an
+    /// API key; per-session `x-opencode-session` headers are injected at run
+    /// time by `resolve_provider_headers`.
+    OpenCodeGo,
     /// CLI refuses to write this — token lives in the encrypted secrets store
     /// and is established by the OAuth login flow, not a flag.
     OpenAiChatGpt,
@@ -46,9 +51,10 @@ impl Provider {
             "native-ollama" | "ollama" => Ok(Provider::NativeOllama),
             "custom" => Ok(Provider::Custom),
             "screenpipe-cloud" | "pi" => Ok(Provider::ScreenpipeCloud),
+            "opencode-go" => Ok(Provider::OpenCodeGo),
             "openai-chatgpt" => Ok(Provider::OpenAiChatGpt),
             other => bail!(
-                "unknown provider '{}'. Valid: openai, anthropic, native-ollama, custom, screenpipe-cloud",
+                "unknown provider '{}'. Valid: openai, anthropic, native-ollama, custom, screenpipe-cloud, opencode-go",
                 other
             ),
         }
@@ -61,6 +67,7 @@ impl Provider {
             Provider::NativeOllama => "native-ollama",
             Provider::Custom => "custom",
             Provider::ScreenpipeCloud => "screenpipe-cloud",
+            Provider::OpenCodeGo => "opencode-go",
             Provider::OpenAiChatGpt => "openai-chatgpt",
         }
     }
@@ -70,7 +77,10 @@ impl Provider {
     }
 
     fn requires_api_key(self) -> bool {
-        matches!(self, Provider::OpenAi | Provider::Anthropic)
+        matches!(
+            self,
+            Provider::OpenAi | Provider::Anthropic | Provider::OpenCodeGo
+        )
     }
 
     fn forbids_url(self) -> bool {
@@ -100,6 +110,9 @@ pub struct PresetInput {
     pub prompt: Option<String>,
     pub max_context_chars: Option<i64>,
     pub max_tokens: Option<i64>,
+    /// Extra HTTP headers for the provider (values may contain
+    /// `${session_id}`, a placeholder per-run).
+    pub custom_headers: Option<HashMap<String, String>>,
     pub set_default: bool,
 }
 
@@ -113,6 +126,9 @@ pub struct PresetPatch {
     pub prompt: Option<String>,
     pub max_context_chars: Option<i64>,
     pub max_tokens: Option<i64>,
+    /// Extra HTTP headers for the provider. `None` leaves the stored value
+    /// untouched; `Some(empty)` removes the key.
+    pub custom_headers: Option<HashMap<String, String>>,
     /// If `Some(true)`, become the default (others unset). `Some(false)` clears
     /// this preset's default flag. `None` leaves untouched.
     pub set_default: Option<bool>,
@@ -355,6 +371,9 @@ pub fn create(input: PresetInput) -> Result<()> {
     if let Some(t) = input.max_tokens {
         new_preset["maxTokens"] = json!(t);
     }
+    if let Some(headers) = input.custom_headers.filter(|h| !h.is_empty()) {
+        new_preset["customHeaders"] = json!(headers);
+    }
 
     let arr = presets_array_mut(&mut store)?;
     if input.set_default {
@@ -465,6 +484,13 @@ pub fn update(id: &str, patch: PresetPatch) -> Result<()> {
     }
     if let Some(t) = patch.max_tokens {
         target.insert("maxTokens".into(), json!(t));
+    }
+    if let Some(headers) = patch.custom_headers {
+        if headers.is_empty() {
+            target.remove("customHeaders");
+        } else {
+            target.insert("customHeaders".into(), json!(headers));
+        }
     }
 
     if let Some(d) = patch.set_default {

@@ -168,6 +168,7 @@ mod tests {
             prompt: None,
             executor: None,
             executor_config: None,
+            custom_headers: None,
         }
     }
 

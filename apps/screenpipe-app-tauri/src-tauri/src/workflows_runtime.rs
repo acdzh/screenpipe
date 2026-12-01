@@ -689,6 +689,7 @@ fn workflow_provider_config(preset: screenpipe_core::pipes::ResolvedPreset) -> P
         allowed_tools: None,
         resume_session_id: None,
         unattended: true,
+        custom_headers: preset.custom_headers,
     }
 }
 
@@ -1565,6 +1566,7 @@ mod tests {
             prompt: Some("Prefer concise answers".into()),
             executor: None,
             executor_config: None,
+            custom_headers: None,
         };
         let config = scope_workflow_agent(workflow_provider_config(preset), false);
         assert_eq!(config.provider, "custom");

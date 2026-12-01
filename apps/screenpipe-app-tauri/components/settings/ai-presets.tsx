@@ -32,7 +32,13 @@ import {
   hostedAiAllowanceForModel,
   shouldWarnLowHostedAiAllowance,
 } from "@/lib/hooks/use-usage-status";
-import { testAiPresetConnection } from "@/lib/utils/ai-preset-connection";
+import {
+  customHeadersToText,
+  headersForPreset,
+  OPENCODE_GO_BASE_URL,
+  parseCustomHeadersText,
+  testAiPresetConnection,
+} from "@/lib/utils/ai-preset-connection";
 import { geminiSelectionUpdate, isGeminiPreset, type AIProviderChoice } from "@/lib/utils/gemini-preset";
 import { CHATGPT_FALLBACK_MODELS } from "@/lib/utils/chatgpt-preset";
 import { openBusinessUpgradeSurface } from "@/lib/upgrade-flow";
@@ -167,6 +173,8 @@ import { msg, useMessages } from "gt-react";
 import { localizeDefinitions } from "@/lib/i18n/definitions";
 import { useUiLocale as useLocale } from "@/lib/i18n/provider";
 
+/** Default model offered when OpenCode Go is picked; the user can change it. */
+const OPENCODE_GO_DEFAULT_MODEL = "glm-5";
 
 // Helper to detect UUID-like strings and format preset names nicely
 const formatPresetName = (name: string): string => {
@@ -528,7 +536,7 @@ const AISection = ({
   };
 
   const updateSettingsPreset = useCallback((presetsObject: Partial<AIPreset>) => {
-    const changesConnection = ["provider", "url", "model", "apiKey"].some(
+    const changesConnection = ["provider", "url", "model", "apiKey", "customHeaders"].some(
       (field) => Object.prototype.hasOwnProperty.call(presetsObject, field),
     );
     if (changesConnection) {
@@ -541,6 +549,36 @@ const AISection = ({
 
   const handleApiKeyChange = useCallback((value: string, isValid: boolean) => {
     updateSettingsPreset({ apiKey: value });
+  }, [updateSettingsPreset]);
+
+  // Free-text JSON for custom headers. Kept separate from the saved preset so a
+  // half-typed object does not clear the stored headers on every keystroke.
+  const [customHeadersText, setCustomHeadersText] = useState(() =>
+    customHeadersToText(settingsPreset?.customHeaders),
+  );
+  // Last value this editor wrote into the preset. Without it the reload effect
+  // below would reformat (and move the caret in) the textarea on every
+  // keystroke, because saving echoes the same value straight back.
+  const lastCustomHeadersWrittenRef = useRef<Record<string, string> | null>(
+    settingsPreset?.customHeaders ?? null,
+  );
+
+  // Switching presets or providers reloads the textarea from whatever preset is
+  // now on screen; typing is otherwise untouched.
+  useEffect(() => {
+    const stored = settingsPreset?.customHeaders ?? null;
+    if (stored === lastCustomHeadersWrittenRef.current) return;
+    lastCustomHeadersWrittenRef.current = stored;
+    setCustomHeadersText(customHeadersToText(stored));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preset?.id, settingsPreset?.provider]);
+
+  const handleCustomHeadersChange = useCallback((text: string) => {
+    setCustomHeadersText(text);
+    const parsed = parseCustomHeadersText(text);
+    if (!parsed.ok) return;
+    lastCustomHeadersWrittenRef.current = parsed.value;
+    updateSettingsPreset({ customHeaders: parsed.value });
   }, [updateSettingsPreset]);
 
   const handleCustomPromptChange = useCallback((value: string, isValid: boolean) => {
@@ -580,6 +618,10 @@ const AISection = ({
         break;
       case "custom":
         newUrl = settingsPreset?.url || "";
+        break;
+      case "opencode-go":
+        newUrl = OPENCODE_GO_BASE_URL;
+        newModel = OPENCODE_GO_DEFAULT_MODEL;
         break;
       case "openai-chatgpt":
         newUrl = "https://api.openai.com/v1";
@@ -755,6 +797,7 @@ const AISection = ({
       url: settingsPreset?.url,
       model: settingsPreset?.model,
       apiKey: settingsPreset?.apiKey,
+      customHeaders: settingsPreset?.customHeaders,
     });
     setLastValidatedConnectionFingerprint(null);
 
@@ -793,12 +836,29 @@ const AISection = ({
       modelsUrl = "https://api.openai.com/v1/models";
     } else if (isAnthropic) {
       modelsUrl = "https://api.anthropic.com/v1/models";
+    } else if (settingsPreset?.provider === "opencode-go") {
+      modelsUrl = aiEndpointUrl(
+        settingsPreset?.url || OPENCODE_GO_BASE_URL,
+        "models",
+      );
     } else {
       modelsUrl = aiEndpointUrl(settingsPreset?.url, "models");
     }
 
-    const headers: Record<string, string> = {};
+    // Custom headers from the preset plus the managed ones for this provider
+    // (`x-opencode-session`, `User-Agent`), so the probe exercises the exact
+    // request shape a chat would send.
+    const presetHeaders = headersForPreset({
+      provider: settingsPreset?.provider,
+      url: settingsPreset?.url,
+      model: settingsPreset?.model,
+      apiKey: settingsPreset?.apiKey,
+      customHeaders: settingsPreset?.customHeaders,
+    });
+    const headers: Record<string, string> = { ...presetHeaders };
     if (settingsPreset?.provider === "openai-chatgpt") {
+      // The ChatGPT probe authenticates with the OAuth token, not a preset key.
+      delete headers.Authorization;
       // Get OAuth token for ChatGPT provider
       try {
         const tokenResult = await commands.chatgptOauthGetToken();
@@ -855,6 +915,8 @@ const AISection = ({
             ? "Is Ollama running? Try: `ollama serve`"
             : settingsPreset?.provider === "custom"
             ? "Verify the URL is correct and the server is running"
+            : settingsPreset?.provider === "opencode-go"
+            ? "Verify your OpenCode API key and network connection"
             : "Check your network connection";
         skipRemaining("endpoint", `Connection failed: ${hint}`);
         return;
@@ -877,7 +939,13 @@ const AISection = ({
             ? "Check your API key at platform.openai.com"
             : "Check your API key is valid and has credits";
         const message = `${modelsResponse!.status}: ${extractAiProviderErrorMessage(responseBody, hint)}`;
-        if (settingsPreset?.provider === "custom") {
+        // Custom and OpenCode Go gateways may not serve /models on the same
+        // path as /chat/completions, so a rejected catalog is not a rejected
+        // credential — the chat probe below decides.
+        if (
+          settingsPreset?.provider === "custom" ||
+          settingsPreset?.provider === "opencode-go"
+        ) {
           setTestResults((prev) => ({
             ...prev,
             auth: { status: "pass", message: "Will verify with chat test" },
@@ -1000,6 +1068,7 @@ const AISection = ({
           url: settingsPreset?.url,
           model: settingsPreset?.model,
           apiKey: settingsPreset?.apiKey,
+          customHeaders: settingsPreset?.customHeaders,
         }, {
           signal: abort.signal,
         });
@@ -1034,7 +1103,7 @@ const AISection = ({
     }
 
     setTestStatus("done");
-  }, [settingsPreset?.provider, settingsPreset?.url, settingsPreset?.apiKey, settingsPreset?.model]);
+  }, [settingsPreset?.provider, settingsPreset?.url, settingsPreset?.apiKey, settingsPreset?.model, settingsPreset?.customHeaders]);
 
   const fetchModels = useCallback(async () => {
     setIsLoadingModels(true);
@@ -1082,14 +1151,49 @@ const AISection = ({
           }));
           setModels(models);
           break;
+        case "opencode-go": {
+          // The Go gateway may not expose /models on the inference path; fall
+          // back to the shared catalog endpoint so the picker is never empty.
+          const headers = headersForPreset({
+            provider: "opencode-go",
+            url: settingsPreset?.url,
+            model: settingsPreset?.model,
+            apiKey: settingsPreset?.apiKey,
+            customHeaders: settingsPreset?.customHeaders,
+          });
+          let opencodeModels: AIModel[] = [];
+          for (const url of [
+            aiEndpointUrl(settingsPreset?.url || OPENCODE_GO_BASE_URL, "models"),
+            "https://opencode.ai/inference/go/v1/models",
+          ]) {
+            try {
+              const response = await tauriFetchWithDeadline(url, { headers });
+              if (!response.ok) continue;
+              opencodeModels = parseOpenAiModelList(await response.json(), {
+                provider: "opencode-go",
+                url: settingsPreset?.url,
+              });
+              if (opencodeModels.length > 0) break;
+            } catch (error) {
+              console.warn(`failed to fetch opencode-go models from ${url}`, error);
+            }
+          }
+          setModels(opencodeModels);
+          break;
+        }
+
         case "custom":
           try {
             const customResponse = await tauriFetchWithDeadline(
               aiEndpointUrl(settingsPreset?.url, "models"),
               {
-                headers: settingsPreset.apiKey
-                  ? { Authorization: `Bearer ${settingsPreset?.apiKey}` }
-                  : {},
+                headers: headersForPreset({
+                  provider: "custom",
+                  url: settingsPreset?.url,
+                  model: settingsPreset?.model,
+                  apiKey: settingsPreset?.apiKey,
+                  customHeaders: settingsPreset?.customHeaders,
+                }),
               }
             );
             if (!customResponse.ok) {
@@ -1237,7 +1341,7 @@ const AISection = ({
       setIsLoadingModels(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsPreset?.provider, settingsPreset?.url, settingsPreset?.apiKey, settings.user?.id, chatgptLoggedIn, uiLanguage]);
+  }, [settingsPreset?.provider, settingsPreset?.url, settingsPreset?.apiKey, settingsPreset?.model, settingsPreset?.customHeaders, settings.user?.id, chatgptLoggedIn, uiLanguage]);
 
   const apiKey = useMemo(() => {
     if (settingsPreset && "apiKey" in settingsPreset) {
@@ -1251,7 +1355,8 @@ const AISection = ({
     if (
       (settingsPreset?.provider === "openai" ||
         settingsPreset?.provider === "anthropic" ||
-        settingsPreset?.provider === "custom") &&
+        settingsPreset?.provider === "custom" ||
+        settingsPreset?.provider === "opencode-go") &&
       isAiApiKeyRequired(settingsPreset) &&
       !settingsPreset.apiKey
     )
@@ -1353,6 +1458,19 @@ const AISection = ({
         />
       )}
 
+      {settingsPreset?.provider === "opencode-go" && (
+        <ValidatedInput
+          id="opencodeGoUrl"
+          label={ui("Base URL")}
+          value={settingsPreset?.url || ""}
+          onChange={(value, isValid) => updateSettingsPreset({ url: value })}
+          validation={(value) => validateAiProviderUrl(value, "opencode-go")}
+          placeholder={OPENCODE_GO_BASE_URL}
+          required={true}
+          helperText={ui("OpenCode Go is OpenAI-compatible; leave the default unless your account uses a regional endpoint.")}
+        />
+      )}
+
       {settingsPreset?.provider === "custom" && !isGeminiPreset(settingsPreset) && (
         <ValidatedInput
           id="customAiUrl"
@@ -1367,8 +1485,10 @@ const AISection = ({
       )}
 
 
-      {(settingsPreset?.provider === "anthropic" || settingsPreset?.provider === "custom" || (apiKeyRequired &&
-        settingsPreset?.provider === "openai")) && (
+      {(settingsPreset?.provider === "anthropic" ||
+        settingsPreset?.provider === "custom" ||
+        settingsPreset?.provider === "opencode-go" ||
+        (apiKeyRequired && settingsPreset?.provider === "openai")) && (
           <div className="w-full">
             <div className="flex flex-col gap-4 mb-4 w-full">
               <Label htmlFor="aiApiKey" className="flex items-center gap-1">
@@ -1432,6 +1552,31 @@ const AISection = ({
             </div>
           </div>
         )}
+
+      {(settingsPreset?.provider === "custom" ||
+        settingsPreset?.provider === "opencode-go") && (
+        <ValidatedTextarea
+          id="customHttpHeaders"
+          label={ui("Custom HTTP Headers (JSON)")}
+          value={customHeadersText}
+          onChange={handleCustomHeadersChange}
+          placeholder={'{\n  "x-tenant": "my-org"\n}'}
+          validation={(value) => {
+            const parsed = parseCustomHeadersText(value);
+            return parsed.ok
+              ? { isValid: true }
+              : { isValid: false, error: parsed.error };
+          }}
+          className="min-h-[80px] resize-none font-mono text-xs"
+          // Plain strings: `${session_id}` contains braces, which gt-react
+          // would otherwise parse as an ICU placeholder.
+          helperText={
+            settingsPreset?.provider === "opencode-go"
+              ? "Optional JSON object. Use ${session_id} to inject the current session id. x-opencode-session is injected automatically per session."
+              : "Optional JSON object of extra request headers. Use ${session_id} to inject the current session id."
+          }
+        />
+      )}
 
       {(connectionFieldErrors.url || connectionFieldErrors.apiKey) && (
         <div role="alert" className="border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">

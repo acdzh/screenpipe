@@ -49,6 +49,7 @@ type PiRunningConfig = {
   apiKey: string | null;
   maxTokens: number;
   maxContextChars: number | null;
+  customHeaders?: Record<string, string> | null;
   systemPrompt: string | null;
   token: string | null;
 };

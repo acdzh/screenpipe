@@ -75,6 +75,7 @@ export type AIProviderType =
 	| "embedded"
 	| "screenpipe-cloud"
 	| "acp"
+	| "opencode-go"
 	| "pi";
 
 export type AcpAgentPresetConfig = {
@@ -115,6 +116,8 @@ export type AIPreset = {
 	model: string;
 	defaultPreset: boolean;
 	prompt: string;
+	/** Extra provider headers; values may contain `${session_id}`. */
+	customHeaders?: Record<string, string> | null;
 } & (
 	| {
 			provider: "openai";
@@ -136,6 +139,10 @@ export type AIPreset = {
 	  }
 	| {
 			provider: "custom";
+			apiKey: string;
+	  }
+	| {
+			provider: "opencode-go";
 			apiKey: string;
 	  }
 	| {
@@ -598,6 +605,7 @@ export function getEffectiveFilters(settings: Settings) {
 }
 
 export const DEFAULT_PROMPT = `Rules:
+- Language: respond and summarize in concise, natural Simplified Chinese by default (including headings, bullets, action items, and Mermaid node labels); keep app names, file paths, URLs, and code identifiers verbatim unless the user asks for another language
 - Media: use standard markdown with angle-bracket local paths, like ![description](</path/to/file.mp4>) for videos and ![description](</path/to/image.jpg>) for images
 - Always wrap local file paths in angle brackets because screenpipe paths often contain spaces or parentheses
 - Diagrams: use \`\`\`mermaid blocks for visual summaries (flowchart, gantt, mindmap, graph)

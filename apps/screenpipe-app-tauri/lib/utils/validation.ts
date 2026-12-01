@@ -46,7 +46,7 @@ export const userSchema = z.object({
   entitlement: z.any().nullable().optional(),
 });
 
-export const aiProviderTypeSchema = z.enum(["openai", "openai-chatgpt", "native-ollama", "custom", "screenpipe-cloud", "pi", "anthropic", "acp"]);
+export const aiProviderTypeSchema = z.enum(["openai", "openai-chatgpt", "native-ollama", "custom", "screenpipe-cloud", "pi", "opencode-go", "anthropic", "acp"]);
 
 export const aiPresetSchema = z.object({
   id: z.string().min(1, "Preset name is required").regex(/^[a-zA-Z0-9\s\-_]+$/, "Only letters, numbers, spaces, hyphens, and underscores allowed").refine(
@@ -60,6 +60,7 @@ export const aiPresetSchema = z.object({
   defaultPreset: z.boolean(),
   apiKey: z.string().nullable(),
   maxContextChars: z.number().int().min(1000, "Must be at least 1,000 characters").max(8000000, "Cannot exceed 8,000,000 characters"),
+  customHeaders: z.record(z.string()).nullable().optional(),
 });
 
 const aecModeSchema = z.enum(["off", "screenpipe", "macos", "windows"]);
@@ -172,7 +173,7 @@ export interface FieldValidationResult {
 }
 
 export type AiPresetConnectionInput = Partial<
-  Pick<AIPreset, "provider" | "url" | "model" | "apiKey">
+  Pick<AIPreset, "provider" | "url" | "model" | "apiKey" | "customHeaders">
 >;
 
 export const GEMINI_OPENAI_BASE_URL =
@@ -216,6 +217,8 @@ export const validateAiProviderUrl = (
   url: string,
   provider?: AIProviderType,
 ): FieldValidationResult => {
+  // Only `custom` needs the Gemini-specific shape check; every other provider
+  // just needs a syntactically valid http(s) URL.
   if (provider !== "custom") return validateUrl(url);
 
   const baseValidation = validateUrl(url);
@@ -266,6 +269,7 @@ export const isAiApiKeyRequired = (preset: AiPresetConnectionInput): boolean => 
   switch (preset.provider) {
     case "openai":
     case "anthropic":
+    case "opencode-go":
       return true;
     case "custom":
       return isGeminiApiUrl(preset.url);
@@ -282,7 +286,11 @@ export const validateAiPresetConnectionFields = (
   const errors: Record<string, string> = {};
   if (!preset.provider) return errors;
 
-  if (preset.provider === "custom" || preset.provider === "native-ollama") {
+  if (
+    preset.provider === "custom" ||
+    preset.provider === "native-ollama" ||
+    preset.provider === "opencode-go"
+  ) {
     const urlValidation = validateAiProviderUrl(preset.url || "", preset.provider);
     if (!urlValidation.isValid && urlValidation.error) errors.url = urlValidation.error;
   }
@@ -314,6 +322,11 @@ export const aiPresetConnectionFingerprint = (
     (preset.url || "").trim().replace(/\/+$/, ""),
     (preset.model || "").trim(),
     preset.apiKey || "",
+    // Header edits change who authenticates but not the URL/model, so they
+    // must invalidate a previously passed connection test on their own.
+    Object.entries(preset.customHeaders || {})
+      .map(([key, value]) => [key.trim(), value])
+      .sort(([a], [b]) => a.localeCompare(b)),
   ]);
 
 export const requiresAiPresetConnectionTest = (
@@ -322,7 +335,8 @@ export const requiresAiPresetConnectionTest = (
   provider === "openai" ||
   provider === "anthropic" ||
   provider === "custom" ||
-  provider === "native-ollama";
+  provider === "native-ollama" ||
+  provider === "opencode-go";
 
 export const shouldRequireAiPresetConnectionTest = (
   current: AiPresetConnectionInput,

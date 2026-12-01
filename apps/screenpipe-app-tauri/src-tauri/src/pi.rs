@@ -7,7 +7,8 @@
 //! Manages the pi coding agent via RPC mode (stdin/stdout JSON protocol).
 
 use screenpipe_core::agents::pi::{
-    apply_custom_provider_compat, screenpipe_cloud_models, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
+    apply_custom_provider_compat, screenpipe_cloud_models, OPENCODE_GO_API_KEY_ENV,
+    OPENCODE_GO_API_KEY_REFERENCE, OPENCODE_GO_BASE_URL, PI_AI_PACKAGE, PI_NAMESPACE_DIR,
     PI_PACKAGE, REQUIRED_PI_EXTENSION_PACKAGE, SCREENPIPE_API_URL, TINFOIL_SDK_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,9 @@ const CONVERSATION_HISTORY_OPEN: &str = "<conversation_history>";
 const CONVERSATION_HISTORY_CLOSE: &str = "</conversation_history>";
 const PI_INSTALL_ARGS: [&str; 2] = ["install", "--ignore-scripts"];
 const NPM_INSTALL_ARGS: [&str; 4] = ["install", "--ignore-scripts", "--no-audit", "--no-fund"];
+/// Session id used when a caller has no conversation identity (tests, config
+/// rebuilds). Real starts always pass the chat's own id.
+const DEFAULT_PROVIDER_SESSION_ID: &str = "chat";
 
 fn is_ephemeral_side_conversation_id(session_id: &str) -> bool {
     let normalized_id = session_id.to_ascii_lowercase();
@@ -2160,6 +2164,12 @@ pub struct PiProviderConfig {
     /// and chat control is disabled. Ignored by the native Pi backend.
     #[serde(default)]
     pub unattended: bool,
+    /// Extra HTTP headers for the provider, from the AI preset. Values may
+    /// contain `${session_id}`, expanded per chat session. Managed headers
+    /// (e.g. `x-opencode-session` for `opencode-go`) are merged in by
+    /// `resolve_provider_headers` in screenpipe-core.
+    #[serde(default)]
+    pub custom_headers: Option<HashMap<String, String>>,
 }
 
 fn uses_acp_backend(config: Option<&PiProviderConfig>) -> bool {
@@ -2316,6 +2326,22 @@ async fn build_models_json_with_api_url(
     provider_config: Option<&PiProviderConfig>,
     api_url: &str,
 ) -> serde_json::Value {
+    build_models_json_for_session(user_token, provider_config, api_url, DEFAULT_PROVIDER_SESSION_ID)
+        .await
+}
+
+/// Build `models.json` for one Pi session.
+///
+/// `session_id` is the stable id of the chat/pipe run: it expands
+/// `${session_id}` inside preset custom headers and suffixes the
+/// `x-opencode-session` header, so OpenCode Go requests from one conversation
+/// stay correlated across turns (see [`resolve_provider_headers`]).
+async fn build_models_json_for_session(
+    user_token: Option<&str>,
+    provider_config: Option<&PiProviderConfig>,
+    api_url: &str,
+    session_id: &str,
+) -> serde_json::Value {
     let mut providers_map = serde_json::Map::new();
 
     // Always add screenpipe cloud provider. A real token is inlined as a
@@ -2340,6 +2366,7 @@ async fn build_models_json_with_api_url(
             "native-ollama" => "ollama",
             "anthropic" => "anthropic-byok",
             "custom" => "custom",
+            "opencode-go" => "opencode-go",
             _ => "", // screenpipe-cloud already added above
         };
 
@@ -2352,6 +2379,8 @@ async fn build_models_json_with_api_url(
                 "https://api.anthropic.com".to_string()
             } else if config.provider == "openai" && config.url.is_empty() {
                 "https://api.openai.com/v1".to_string()
+            } else if config.provider == "opencode-go" && config.url.is_empty() {
+                OPENCODE_GO_BASE_URL.to_string()
             } else {
                 config.url.clone()
             };
@@ -2371,6 +2400,7 @@ async fn build_models_json_with_api_url(
                     "openai-chatgpt" => "$OPENAI_CHATGPT_TOKEN".to_string(),
                     "anthropic" => "$ANTHROPIC_API_KEY".to_string(),
                     "custom" => "$CUSTOM_API_KEY".to_string(),
+                    "opencode-go" => OPENCODE_GO_API_KEY_REFERENCE.to_string(),
                     _ => "".to_string(),
                 };
 
@@ -2449,6 +2479,14 @@ async fn build_models_json_with_api_url(
                 if provider_name == "custom" {
                     apply_custom_provider_compat(&mut user_provider);
                 }
+                // Provider headers live in one place: preset custom headers
+                // plus the managed ones for `opencode-go` / `custom`.
+                screenpipe_core::agents::pi::apply_provider_headers(
+                    &mut user_provider,
+                    &config.provider,
+                    config.custom_headers.as_ref(),
+                    session_id,
+                );
 
                 providers_map.insert(provider_name.to_string(), user_provider);
             }
@@ -2462,6 +2500,7 @@ async fn build_models_json_with_api_url(
 async fn ensure_pi_config(
     user_token: Option<&str>,
     provider_config: Option<&PiProviderConfig>,
+    session_id: &str,
 ) -> Result<(), String> {
     let config_dir = get_pi_config_dir()?;
     std::fs::create_dir_all(&config_dir)
@@ -2469,7 +2508,7 @@ async fn ensure_pi_config(
 
     let api_url = crate::config::screenpipe_ai_gateway_url()?;
     let new_providers =
-        build_models_json_with_api_url(user_token, provider_config, &api_url).await;
+        build_models_json_for_session(user_token, provider_config, &api_url, session_id).await;
 
     // Merge into existing models.json to avoid race conditions with concurrent pipes
     let models_path = config_dir.join("models.json");
@@ -2817,6 +2856,7 @@ fn pi_registry_provider(provider: &str, url: &str) -> Result<&'static str, Strin
         "anthropic" => "anthropic-byok",
         // "custom" requires a valid URL; fall back to screenpipe cloud if missing
         "custom" if !url.is_empty() => "custom",
+        "opencode-go" => "opencode-go",
         "acp" => return Err(ACP_PRESET_WITHOUT_BACKEND.to_string()),
         "screenpipe-cloud" | "pi" | _ => "screenpipe",
     })
@@ -3026,7 +3066,7 @@ pub async fn pi_start_inner(
         ensure_web_search_extension(&project_dir, provider_config.as_ref())?;
 
         // Ensure Pi is configured with the user's provider
-        ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
+        ensure_pi_config(user_token.as_deref(), provider_config.as_ref(), session_id).await?;
         if !extension_safe_mode {
             if let Err(error) = ensure_required_pi_extension_package().await {
                 // The baseline subagent package improves capability, but a
@@ -3070,7 +3110,7 @@ pub async fn pi_start_inner(
         // repairs the physical install. Kept fatal (`?`) to match native pi's
         // guarantee — a fresh pi-acp user gets the baseline or fails loudly,
         // rather than silently degraded.
-        ensure_pi_config(user_token.as_deref(), provider_config.as_ref()).await?;
+        ensure_pi_config(user_token.as_deref(), provider_config.as_ref(), session_id).await?;
         if !extension_safe_mode {
             ensure_required_pi_extension_package().await?;
         }
@@ -3709,6 +3749,9 @@ pub async fn pi_start_inner(
                     }
                     "custom" => {
                         cmd.env("CUSTOM_API_KEY", api_key);
+                    }
+                    "opencode-go" => {
+                        cmd.env(OPENCODE_GO_API_KEY_ENV, api_key);
                     }
                     _ => {}
                 }
@@ -6342,6 +6385,7 @@ mod tests {
             allowed_tools: None,
             resume_session_id: None,
             unattended: false,
+            custom_headers: None,
         };
         let first = super::pi_launch_fingerprint("/tmp/pi-chat", Some("token"), Some(&config));
         let duplicate = super::pi_launch_fingerprint("/tmp/pi-chat", Some("token"), Some(&config));
@@ -7755,9 +7799,10 @@ error: InstallFailed extracting tarball"#;
     // -- build_models_json tests --
 
     use super::{
-        build_models_json, build_models_json_with_api_url, pi_registry_provider, resolve_pi_model,
-        PiProviderConfig, ACP_PRESET_WITHOUT_BACKEND,
+        build_models_json, build_models_json_for_session, build_models_json_with_api_url,
+        pi_registry_provider, resolve_pi_model, PiProviderConfig, ACP_PRESET_WITHOUT_BACKEND,
     };
+    use std::collections::HashMap;
 
     fn make_provider_config(provider: &str, model: &str) -> PiProviderConfig {
         PiProviderConfig {
@@ -7773,6 +7818,7 @@ error: InstallFailed extracting tarball"#;
             allowed_tools: None,
             resume_session_id: None,
             unattended: false,
+            custom_headers: None,
         }
     }
 
@@ -7846,6 +7892,10 @@ error: InstallFailed extracting tarball"#;
         assert_eq!(
             pi_registry_provider("custom", "http://localhost:11434/v1").unwrap(),
             "custom"
+        );
+        assert_eq!(
+            pi_registry_provider("opencode-go", "").unwrap(),
+            "opencode-go"
         );
         // custom without a URL keeps its long-standing cloud fallback
         assert_eq!(pi_registry_provider("custom", "").unwrap(), "screenpipe");
@@ -8044,6 +8094,7 @@ error: InstallFailed extracting tarball"#;
             ("openai-chatgpt", "openai-chatgpt", "$OPENAI_CHATGPT_TOKEN"),
             ("anthropic", "anthropic-byok", "$ANTHROPIC_API_KEY"),
             ("custom", "custom", "$CUSTOM_API_KEY"),
+            ("opencode-go", "opencode-go", "$OPENCODE_GO_API_KEY"),
         ] {
             let mut pc = make_provider_config(provider, "some-model");
             if provider == "custom" {
@@ -8261,6 +8312,32 @@ error: InstallFailed extracting tarball"#;
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_build_models_json_opencode_go_uses_go_gateway_and_session_headers() {
+        let mut pc = make_provider_config("opencode-go", "glm-5");
+        pc.custom_headers = Some(HashMap::from([(
+            "x-tenant".to_string(),
+            "org-${session_id}".to_string(),
+        )]));
+        let config = build_models_json_for_session(
+            None,
+            Some(&pc),
+            "http://127.0.0.1:8787/v1",
+            "conv-42",
+        )
+        .await;
+        let provider = &config["providers"]["opencode-go"];
+        assert_eq!(
+            provider["baseUrl"],
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(provider["api"], "openai-completions");
+        assert_eq!(provider["apiKey"], "$OPENCODE_GO_API_KEY");
+        assert_eq!(provider["headers"]["x-tenant"], "org-conv-42");
+        assert_eq!(provider["headers"]["x-opencode-session"], "ses_conv-42");
+        assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
     }
 
     #[tokio::test]

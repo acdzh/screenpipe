@@ -74,6 +74,7 @@ function providerConfig(preset: AIPreset): PiProviderConfig {
     url: preset.url || "",
     model: preset.model || "",
     apiKey: preset.apiKey || null,
+    customHeaders: preset.customHeaders ?? null,
     maxTokens: Math.max(64, Math.min(effective.maxTokens ?? 4_096, 8_192)),
     ...(effective.maxContextChars != null
       ? { maxContextChars: effective.maxContextChars }

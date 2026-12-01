@@ -22,6 +22,7 @@ export interface AIProviderCardProps {
     | "native-ollama"
     | "anthropic"
     | "custom"
+    | "opencode-go"
     | "embedded"
     | "screenpipe-cloud"
     | "acp";
@@ -120,6 +121,7 @@ export function AIProviderChoices({
   const geminiSelected = isGeminiPreset({ provider: selectedProvider, url: selectedUrl });
   const advancedSelected =
     selectedProvider === "custom" ||
+    selectedProvider === "opencode-go" ||
     selectedProvider === "openai-chatgpt" ||
     selectedProvider === "anthropic" ||
     selectedProvider === "native-ollama" ||
@@ -218,6 +220,15 @@ export function AIProviderChoices({
                 imageSrc="/images/ollama.png"
                 selected={selectedProvider === "native-ollama"}
                 onClick={() => onSelectProvider("native-ollama")}
+              />
+
+              <AIProviderCard
+                type="opencode-go"
+                title={ui("OpenCode Go")}
+                description={ui("Use OpenCode Go models with an OpenCode API key.")}
+                imageSrc="/images/opencode.svg"
+                selected={selectedProvider === "opencode-go"}
+                onClick={() => onSelectProvider("opencode-go")}
               />
 
               <AIProviderCard

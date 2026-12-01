@@ -1744,6 +1744,8 @@ pub enum AIProviderType {
     Acp,
     #[serde(rename = "pi", alias = "opencode")]
     Pi,
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
     #[serde(rename = "anthropic")]
     Anthropic,
 }
@@ -1798,6 +1800,14 @@ pub struct AIPreset {
     pub max_context_chars: i32,
     #[serde(rename = "maxTokens", default = "default_max_tokens")]
     pub max_tokens: i32,
+    /// Extra HTTP headers sent to OpenAI-compatible providers. Values may
+    /// contain `${session_id}`, replaced per session at request time.
+    #[serde(
+        rename = "customHeaders",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_headers: Option<HashMap<String, String>>,
 }
 
 fn default_max_tokens() -> i32 {
@@ -1818,6 +1828,7 @@ impl Default for AIPreset {
             api_key: None,
             max_context_chars: 512000,
             max_tokens: 4096,
+            custom_headers: None,
         }
     }
 }
@@ -2079,6 +2090,7 @@ impl Default for SettingsStore {
             id: "screenpipe-cloud".to_string(),
             prompt: r#"IMPORTANT: At the start of every conversation, read the files in .pi/skills/ directory (e.g. .pi/skills/screenpipe-api/SKILL.md and .pi/skills/screenpipe-cli/SKILL.md) before responding.
 Rules:
+- Language: respond and summarize in concise, natural Simplified Chinese by default (including headings, bullets, action items, and Mermaid node labels); keep app names, file paths, URLs, and code identifiers verbatim unless the user asks for another language
 - Media: use standard markdown with angle-bracket local paths, like ![description](</path/to/file.mp4>) for videos and ![description](</path/to/image.jpg>) for images
 - Always wrap local file paths in angle brackets because screenpipe paths often contain spaces or parentheses
 - Always answer my question/intent, do not make up things
@@ -2092,6 +2104,7 @@ Rules:
             api_key: None,
             max_context_chars: 128000,
             max_tokens: 4096,
+            custom_headers: None,
         };
 
         // Rust persists store.bin before the frontend mounts. Null values
@@ -2298,6 +2311,7 @@ impl SettingsStore {
                 "screenpipe-cloud",
                 "acp",
                 "opencode",
+                "opencode-go",
                 "pi",
                 "anthropic",
             ];

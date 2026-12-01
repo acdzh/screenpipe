@@ -27,6 +27,8 @@ type PiRunningConfig = {
   apiKey: string | null;
   maxTokens: number;
   maxContextChars: number | null;
+  /** Optional: fixtures that predate custom headers omit it. */
+  customHeaders?: PiProviderConfig["customHeaders"];
   systemPrompt: string | null;
   token: string | null;
 };
@@ -221,6 +223,7 @@ export function usePiSessionLifecycle({
       apiKey: p.apiKey || null,
       maxTokens: p.maxTokens ?? 4096,
       maxContextChars: p.maxContextChars ?? null,
+      customHeaders: p.customHeaders ?? null,
       systemPrompt,
       resumeSessionId,
     };
@@ -233,6 +236,7 @@ export function usePiSessionLifecycle({
     activePreset?.prompt,
     activePreset?.provider,
     activePreset?.url,
+    activePreset?.customHeaders,
     allConnectionItems,
     appItems,
     connections,
@@ -250,6 +254,7 @@ export function usePiSessionLifecycle({
       apiKey: providerConfig.apiKey,
       maxTokens: providerConfig.maxTokens,
       maxContextChars: providerConfig.maxContextChars ?? null,
+      customHeaders: providerConfig.customHeaders ?? null,
       systemPrompt: providerConfig.systemPrompt,
       token: userToken ?? null,
     };
@@ -403,6 +408,9 @@ export function usePiSessionLifecycle({
       running.apiKey !== providerConfig.apiKey ||
       running.maxTokens !== providerConfig.maxTokens ||
       running.maxContextChars !== (providerConfig.maxContextChars ?? null) ||
+      // Headers are baked into models.json at spawn, so an edit needs a restart.
+      JSON.stringify(running.customHeaders ?? null) !==
+        JSON.stringify(providerConfig.customHeaders ?? null) ||
       running.systemPrompt !== providerConfig.systemPrompt ||
       running.token !== (userToken ?? null);
 

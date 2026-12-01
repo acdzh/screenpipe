@@ -57,6 +57,7 @@ export function buildDailySummaryProviderConfig(
       Math.min(effectivePreset.maxTokens ?? 4_096, 8_192),
     ),
     maxContextChars: effectivePreset.maxContextChars,
+    customHeaders: preset.customHeaders ?? null,
     systemPrompt: [presetPrompt, systemPrompt].filter(Boolean).join("\n\n"),
   };
 }

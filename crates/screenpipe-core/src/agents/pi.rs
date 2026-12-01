@@ -12,6 +12,7 @@ use anyhow::{anyhow, Result};
 use arc_swap::ArcSwap;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -124,6 +125,112 @@ const PI_INSTALL_ARGS: [&str; 3] = ["install", "--force", "--ignore-scripts"];
 const CUSTOM_PROVIDER_USER_AGENT: &str = "screenpipe";
 const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
+
+/// Canonical provider key for OpenCode Go (OpenAI-compatible inference gateway).
+pub const OPENCODE_GO_PROVIDER: &str = "opencode-go";
+/// Fixed base URL of the OpenCode Go OpenAI-compatible API.
+pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// Environment variable Pi resolves `$OPENCODE_GO_API_KEY` from.
+pub const OPENCODE_GO_API_KEY_ENV: &str = "OPENCODE_GO_API_KEY";
+/// `models.json` apiKey value: Pi's `$NAME` env-var reference syntax.
+pub const OPENCODE_GO_API_KEY_REFERENCE: &str = "$OPENCODE_GO_API_KEY";
+/// Header OpenCode Go uses to correlate requests within one agent session.
+pub const OPENCODE_GO_SESSION_HEADER: &str = "x-opencode-session";
+/// Placeholder replaced with the current session id inside header values.
+pub const SESSION_ID_HEADER_PLACEHOLDER: &str = "${session_id}";
+
+/// Build the HTTP headers Pi should send for `provider`.
+///
+/// This is the single source of truth for provider headers: both the desktop Pi
+/// launcher (`src-tauri/src/pi.rs`) and the pipe executor
+/// (`crates/screenpipe-core/src/pipes/mod.rs`) write the result into
+/// `models.json` so a header can never be injected on one path only.
+///
+/// - User-configured `custom_headers` are copied first, keys trimmed and empty
+///   keys dropped; `${session_id}` inside a value expands to `session_id`.
+/// - `opencode-go` gets `x-opencode-session: ses_<session_id>` and a
+///   `User-Agent: screenpipe` unless the user configured either header.
+/// - `custom` keeps the long-standing `User-Agent: screenpipe` default.
+pub fn resolve_provider_headers(
+    provider: &str,
+    custom_headers: Option<&HashMap<String, String>>,
+    session_id: &str,
+) -> HashMap<String, String> {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    if let Some(configured) = custom_headers {
+        for (key, value) in configured {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            headers.insert(
+                key.to_string(),
+                value.replace(SESSION_ID_HEADER_PLACEHOLDER, session_id),
+            );
+        }
+    }
+
+    if provider == OPENCODE_GO_PROVIDER {
+        if !has_header(&headers, OPENCODE_GO_SESSION_HEADER) {
+            headers.insert(
+                OPENCODE_GO_SESSION_HEADER.to_string(),
+                format!("ses_{}", session_id),
+            );
+        }
+        if !has_header(&headers, "user-agent") {
+            headers.insert(
+                "User-Agent".to_string(),
+                CUSTOM_PROVIDER_USER_AGENT.to_string(),
+            );
+        }
+    } else if provider == "custom" && !has_header(&headers, "user-agent") {
+        headers.insert(
+            "User-Agent".to_string(),
+            CUSTOM_PROVIDER_USER_AGENT.to_string(),
+        );
+    }
+
+    headers
+}
+
+/// Case-insensitive header presence check. A `fn` rather than a closure so the
+/// caller can keep mutating the map it inspects.
+fn has_header(headers: &HashMap<String, String>, name: &str) -> bool {
+    headers
+        .keys()
+        .any(|header| header.eq_ignore_ascii_case(name))
+}
+
+/// Write `resolve_provider_headers` output into a `models.json` provider entry.
+///
+/// An empty result removes nothing: the entry keeps whatever headers it had, so
+/// a provider without configured headers is not rewritten every run.
+pub fn apply_provider_headers(
+    provider_entry: &mut serde_json::Value,
+    provider: &str,
+    custom_headers: Option<&HashMap<String, String>>,
+    session_id: &str,
+) {
+    let headers = resolve_provider_headers(provider, custom_headers, session_id);
+    if headers.is_empty() {
+        return;
+    }
+    let Some(provider_object) = provider_entry.as_object_mut() else {
+        return;
+    };
+    let existing = provider_object
+        .entry("headers".to_string())
+        .or_insert_with(|| json!({}));
+    if !existing.is_object() {
+        *existing = json!({});
+    }
+    let existing = existing
+        .as_object_mut()
+        .expect("provider headers were initialized as an object");
+    for (key, value) in headers {
+        existing.insert(key, json!(value));
+    }
+}
 
 /// Apply compatibility settings required by OpenAI-compatible custom endpoints.
 ///
@@ -1453,12 +1560,18 @@ impl PiExecutor {
     /// When a pipe uses a non-screenpipe provider (e.g. ollama, openai), pass
     /// the resolved `provider`, `model`, and optional `provider_url` so the
     /// corresponding entry is written to `models.json`.
+    ///
+    /// `custom_headers` comes from the preset and `session_id` is the stable id
+    /// of the current run; together they feed [`resolve_provider_headers`], so
+    /// the per-session headers land in the same file Pi reads.
     pub async fn ensure_pi_config(
         user_token: Option<&str>,
         api_url: &str,
         provider: Option<&str>,
         model: Option<&str>,
         provider_url: Option<&str>,
+        custom_headers: Option<&HashMap<String, String>>,
+        session_id: &str,
     ) -> Result<()> {
         if matches!(
             provider,
@@ -1568,6 +1681,11 @@ impl PiExecutor {
                         provider_url.unwrap_or("https://api.anthropic.com"),
                         "$ANTHROPIC_API_KEY",
                     ),
+                    "opencode-go" => (
+                        OPENCODE_GO_PROVIDER,
+                        provider_url.unwrap_or(OPENCODE_GO_BASE_URL),
+                        OPENCODE_GO_API_KEY_REFERENCE,
+                    ),
                     other => (other, provider_url.unwrap_or(""), "$CUSTOM_API_KEY"),
                 };
 
@@ -1648,6 +1766,11 @@ impl PiExecutor {
                             if prov == "custom" {
                                 apply_custom_provider_compat(entry);
                             }
+                            // Provider headers (user-configured plus the
+                            // per-session `opencode-go` ones) are written here
+                            // so a pipe run and an interactive chat share one
+                            // header source.
+                            apply_provider_headers(entry, prov, custom_headers, session_id);
                         }
                     }
 
@@ -1944,6 +2067,9 @@ impl PiExecutor {
                     "screenpipe" if cloud_token.is_none() => {
                         cmd.env("SCREENPIPE_API_KEY", key);
                     }
+                    OPENCODE_GO_PROVIDER => {
+                        cmd.env(OPENCODE_GO_API_KEY_ENV, key);
+                    }
                     _ => {}
                 }
             }
@@ -2104,6 +2230,9 @@ impl PiExecutor {
                     // Ensure screenpipe API key is set as env var fallback
                     "screenpipe" if cloud_token.is_none() => {
                         cmd.env("SCREENPIPE_API_KEY", key);
+                    }
+                    OPENCODE_GO_PROVIDER => {
+                        cmd.env(OPENCODE_GO_API_KEY_ENV, key);
                     }
                     _ => {}
                 }
@@ -2333,6 +2462,9 @@ impl AgentExecutor for PiExecutor {
         }
         let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
+        // Stable id for this run: expands `${session_id}` in custom headers and
+        // suffixes the auto-injected `x-opencode-session`.
+        let run_session_id = format!("pipe_{}", uuid::Uuid::new_v4());
 
         let (resolved_model, fell_back_from) = self
             .resolve_screenpipe_model(model, &resolved_provider)
@@ -2351,6 +2483,8 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
+            None,
+            &run_session_id,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -2414,6 +2548,8 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
+                None,
+                &run_session_id,
             )
             .await?;
             output = self
@@ -2511,6 +2647,8 @@ impl AgentExecutor for PiExecutor {
         }
         let workflow_save_state = crate::workflows::pipeline::save_state(working_dir).await?;
         let resolved_provider = provider.unwrap_or("screenpipe").to_string();
+        // Stable id for this run (see `run` above).
+        let run_session_id = format!("pipe_{}", uuid::Uuid::new_v4());
         let (resolved_model, fell_back_from) = self
             .resolve_screenpipe_model(model, &resolved_provider)
             .await;
@@ -2534,6 +2672,8 @@ impl AgentExecutor for PiExecutor {
             provider,
             Some(&resolved_model),
             provider_url,
+            None,
+            &run_session_id,
         )
         .await?;
         // Use filtered skills if permissions are configured, unfiltered otherwise
@@ -2597,6 +2737,8 @@ impl AgentExecutor for PiExecutor {
                 provider,
                 Some(&resolved_model),
                 provider_url,
+                None,
+                &run_session_id,
             )
             .await?;
             output = self
@@ -4886,6 +5028,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_headers_expand_session_placeholder_and_trim_keys() {
+        let configured = HashMap::from([
+            ("  x-tenant  ".to_string(), "org-${session_id}".to_string()),
+            (" ".to_string(), "dropped".to_string()),
+        ]);
+        let headers = super::resolve_provider_headers(
+            "custom",
+            Some(&configured),
+            "ses-123",
+        );
+        assert_eq!(headers.get("x-tenant").map(String::as_str), Some("org-ses-123"));
+        assert!(!headers.keys().any(|key| key.trim().is_empty()));
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("screenpipe"));
+    }
+
+    #[test]
+    fn opencode_go_headers_add_session_and_user_agent_once() {
+        let headers = super::resolve_provider_headers("opencode-go", None, "abc");
+        assert_eq!(
+            headers.get("x-opencode-session").map(String::as_str),
+            Some("ses_abc")
+        );
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("screenpipe"));
+
+        // A user-configured value wins, including alternate casing.
+        let configured = HashMap::from([
+            ("X-OpenCode-Session".to_string(), "manual".to_string()),
+            ("user-agent".to_string(), "custom-agent".to_string()),
+        ]);
+        let headers = super::resolve_provider_headers("opencode-go", Some(&configured), "abc");
+        assert_eq!(
+            headers.get("X-OpenCode-Session").map(String::as_str),
+            Some("manual")
+        );
+        assert_eq!(
+            headers.get("user-agent").map(String::as_str),
+            Some("custom-agent")
+        );
+        assert!(!headers.contains_key("x-opencode-session"));
+    }
+
+    #[test]
+    fn other_providers_get_no_managed_headers() {
+        let headers = super::resolve_provider_headers("openai", None, "abc");
+        assert!(headers.is_empty());
+    }
+
+    #[test]
     fn pi_prompt_input_preserves_long_user_and_system_roles() {
         let user = format!(
             "user role\n{}\nUnicode: 雪 🚀\nShell: %PATH% & | < > ^ $() `quoted`",
@@ -6470,6 +6660,8 @@ mod tests {
                 Some("screenpipe"),
                 Some(model),
                 None,
+                None,
+                "test-session",
             )
             .await
             .expect_err("retired model must fail before setup");
@@ -6980,6 +7172,8 @@ mod tests {
             Some("ollama"),
             Some("qwen3:8b"),
             Some("http://localhost:11434/v1"),
+            None,
+            "test-session",
         )
         .await
         .expect("ensure_pi_config should succeed");

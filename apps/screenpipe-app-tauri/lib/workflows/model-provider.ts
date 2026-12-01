@@ -19,6 +19,7 @@ export const supportsWorkflowPreset = (preset: AIPreset) =>
     "anthropic",
     "custom",
     "native-ollama",
+    "opencode-go",
     "pi",
   ].includes(preset.provider) && !isRetiredHostedPreset(preset);
 
@@ -37,6 +38,7 @@ export async function resolveWorkflowProvider(
       acpAgent: null,
       backend: null,
       maxContextChars: null,
+      customHeaders: null,
     };
   }
   const settings = await (
@@ -63,6 +65,7 @@ export async function resolveWorkflowProvider(
     apiKey: preset.apiKey || null,
     maxContextChars: preset.maxContextChars,
     maxTokens: preset.maxTokens ?? config.maxTokens,
+    customHeaders: preset.customHeaders ?? null,
     systemPrompt: [config.systemPrompt, preset.prompt]
       .filter(Boolean)
       .join("\n\n"),

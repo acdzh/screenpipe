@@ -1681,6 +1681,10 @@ pub struct ResolvedPreset {
     pub executor: Option<String>,
     /// Opaque preset data consumed by the selected executor.
     pub executor_config: Option<serde_json::Value>,
+    /// Extra HTTP headers from the preset. Values may contain
+    /// `${session_id}`; managed per-provider headers are added on top by
+    /// `screenpipe_core::agents::pi::resolve_provider_headers`.
+    pub custom_headers: Option<HashMap<String, String>>,
 }
 
 struct ResolvedPresetChoice {
@@ -2137,6 +2141,7 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
             "openai-chatgpt" => Some("openai-chatgpt"),
             "anthropic" => Some("anthropic"),
             "custom" => Some("custom"), // custom uses openai-compatible API at a user-specified URL
+            "opencode-go" => Some("opencode-go"),
             "acp" => Some("acp"),
             _ => None,
         })
@@ -2166,6 +2171,20 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
+    // Extra provider headers saved on the preset (`customHeaders`). Absent or
+    // non-object values resolve to `None`, which keeps the previous behaviour
+    // of sending only the managed headers.
+    let custom_headers = preset.get("customHeaders").and_then(|value| {
+        let object = value.as_object()?;
+        let headers = object
+            .iter()
+            .filter_map(|(key, value)| {
+                value.as_str().map(|value| (key.clone(), value.to_string()))
+            })
+            .collect::<HashMap<_, _>>();
+        (!headers.is_empty()).then_some(headers)
+    });
+
     Some(ResolvedPreset {
         model,
         provider,
@@ -2174,6 +2193,7 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         prompt,
         executor: is_acp.then(|| "acp".to_string()),
         executor_config,
+        custom_headers,
     })
 }
 
@@ -2878,6 +2898,16 @@ pub fn pipe_conversation_id(pipe_name: &str, execution_id: i64, continues_chat: 
         format!("pipe:{pipe_name}:continuous")
     } else {
         format!("pipe:{pipe_name}:{execution_id}")
+    }
+}
+
+/// Stable session id for one pipe execution. Used as the per-session value for
+/// provider headers (`${session_id}` expansion and the `x-opencode-session`
+/// suffix) so every turn of the same execution reuses one session identity.
+fn pipe_session_id(pipe_name: &str, execution_id: Option<i64>) -> String {
+    match execution_id {
+        Some(id) => format!("pipe_{pipe_name}_{id}"),
+        None => format!("pipe_{pipe_name}_{}", uuid::Uuid::new_v4()),
     }
 }
 
@@ -4172,6 +4202,7 @@ impl PipeManager {
             preset_prompt,
             run_agent,
             run_executor_config,
+            run_custom_headers,
         ) = if let Some(chat_config) = existing_chat_executor_config(&config) {
             (
                 "existing chat".to_string(),
@@ -4181,6 +4212,7 @@ impl PipeManager {
                 None,
                 CHAT_DESTINATION_EXECUTOR.to_string(),
                 Some(chat_config),
+                None,
             )
         } else if config.agent == "cloud-agent" {
             let cloud = cloud_agent_run_settings(&config, &body)
@@ -4193,6 +4225,7 @@ impl PipeManager {
                 None,
                 "cloud-agent".to_string(),
                 Some(cloud.executor_config),
+                None,
             )
         } else if let Some(preset_id) = config.preset.first() {
             match resolve_preset(&self.pipes_dir, preset_id) {
@@ -4204,6 +4237,7 @@ impl PipeManager {
                     resolved.prompt,
                     resolved.executor.unwrap_or_else(|| config.agent.clone()),
                     resolved.executor_config,
+                    resolved.custom_headers,
                 ),
                 None if is_enterprise_managed(&config) => {
                     remove_pid_file(&self.pipes_dir, name);
@@ -4223,6 +4257,7 @@ impl PipeManager {
                     None,
                     config.agent.clone(),
                     None,
+                    None,
                 ),
             }
         } else {
@@ -4236,6 +4271,7 @@ impl PipeManager {
                     resolved.prompt,
                     resolved.executor.unwrap_or_else(|| config.agent.clone()),
                     resolved.executor_config,
+                    resolved.custom_headers,
                 ),
                 None => (
                     config.model.clone(),
@@ -4244,6 +4280,7 @@ impl PipeManager {
                     None,
                     None,
                     config.agent.clone(),
+                    None,
                     None,
                 ),
             }
@@ -4379,6 +4416,11 @@ impl PipeManager {
             self.pipes_dir.clone(),
         );
 
+        // Stable per-run session id, used both as the `x-opencode-session`
+        // suffix and as the `${session_id}` expansion inside custom headers, so
+        // every turn of one pipe execution reports the same OpenCode session.
+        let run_session_id = pipe_session_id(&pipe_name, exec_id);
+
         // Pre-configure pi
         let mut pipe_token: Option<String> = None;
         if run_agent == "pi" {
@@ -4389,6 +4431,8 @@ impl PipeManager {
                 run_provider.as_deref(),
                 Some(&run_model),
                 run_provider_url.as_deref(),
+                run_custom_headers.as_ref(),
+                &run_session_id,
             )
             .await
             {
@@ -4807,6 +4851,7 @@ impl PipeManager {
                 active_preset_idx,
                 run_agent,
                 run_executor_config,
+                run_custom_headers,
             ) = if let Some(chat_config) = existing_chat_executor_config(&config) {
                 (
                     "existing chat".to_string(),
@@ -4818,6 +4863,7 @@ impl PipeManager {
                     None,
                     CHAT_DESTINATION_EXECUTOR.to_string(),
                     Some(chat_config),
+                    None,
                 )
             } else if config.agent == "cloud-agent" {
                 let cloud = match cloud_agent_run_settings(&config, &body) {
@@ -4838,6 +4884,7 @@ impl PipeManager {
                     None,
                     "cloud-agent".to_string(),
                     Some(cloud.executor_config),
+                    None,
                 )
             } else if !preset_ids.is_empty() {
                 // Pick the best available preset using the circuit breaker, but
@@ -4892,6 +4939,7 @@ impl PipeManager {
                             Some(idx),
                             resolved.executor.unwrap_or_else(|| config.agent.clone()),
                             resolved.executor_config,
+                            resolved.custom_headers,
                         )
                     }
                     None => {
@@ -4933,6 +4981,7 @@ impl PipeManager {
                             None,
                             resolved.executor.unwrap_or_else(|| config.agent.clone()),
                             resolved.executor_config,
+                            resolved.custom_headers,
                         )
                     }
                     None => {
@@ -4946,6 +4995,7 @@ impl PipeManager {
                             None,
                             None,
                             config.agent.clone(),
+                            None,
                             None,
                         )
                     }
@@ -5067,6 +5117,10 @@ impl PipeManager {
                 self.pipes_dir.clone(),
             );
 
+            // Stable per-run session id (see `pipe_session_id`), shared by the
+            // `${session_id}` header placeholder and `x-opencode-session`.
+            let run_session_id = pipe_session_id(name, exec_id);
+
             // Pre-configure pi with the pipe's provider so models.json has the
             // right entry before the agent subprocess starts.
             let mut pipe_token: Option<String> = None;
@@ -5077,6 +5131,8 @@ impl PipeManager {
                     run_provider.as_deref(),
                     Some(&run_model),
                     run_provider_url.as_deref(),
+                    run_custom_headers.as_ref(),
+                    &run_session_id,
                 )
                 .await
                 {
@@ -6645,6 +6701,7 @@ impl PipeManager {
                         executor_config,
                         active_preset_id,
                         active_preset_idx,
+                        custom_headers,
                     ) = if let Some(chat_config) = existing_chat_executor_config(config) {
                         (
                             "existing chat".to_string(),
@@ -6654,6 +6711,7 @@ impl PipeManager {
                             None,
                             CHAT_DESTINATION_EXECUTOR.to_string(),
                             Some(chat_config),
+                            None,
                             None,
                             None,
                         )
@@ -6675,6 +6733,7 @@ impl PipeManager {
                             None,
                             "cloud-agent".to_string(),
                             Some(cloud.executor_config),
+                            None,
                             None,
                             None,
                         )
@@ -6716,6 +6775,7 @@ impl PipeManager {
                                     resolved.executor_config,
                                     Some(preset_id),
                                     Some(preset_idx),
+                                    resolved.custom_headers,
                                 )
                             }
                             None => {
@@ -6831,6 +6891,7 @@ impl PipeManager {
                                     resolved.executor_config,
                                     None,
                                     None,
+                                    resolved.custom_headers,
                                 )
                             }
                             None => (
@@ -6840,6 +6901,7 @@ impl PipeManager {
                                 None,
                                 None,
                                 config.agent.clone(),
+                                None,
                                 None,
                                 None,
                                 None,
@@ -6904,6 +6966,14 @@ impl PipeManager {
                     let run_handle = handle.clone();
                     let stop_requested = handle.stop_requested.clone();
 
+                    // Stable session id for this scheduled run: keeps the
+                    // per-session provider headers (`${session_id}`,
+                    // `x-opencode-session`) pointing at one OpenCode session
+                    // across retries of the same execution. The execution row
+                    // is created later inside the spawned task, so the id is
+                    // generated here rather than derived from it.
+                    let run_session_id = pipe_session_id(name, None);
+
                     // Pre-configure pi with the pipe's provider
                     let mut pipe_token: Option<String> = None;
                     if run_agent == "pi" {
@@ -6914,6 +6984,8 @@ impl PipeManager {
                             provider.as_deref(),
                             Some(&model),
                             provider_url.as_deref(),
+                            custom_headers.as_ref(),
+                            &run_session_id,
                         )
                         .await
                         {

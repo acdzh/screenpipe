@@ -88,6 +88,7 @@ function buildTitleProviderConfig(preset: AIPreset): PiProviderConfig {
     url: preset.url || "",
     model: preset.model || "",
     apiKey: ("apiKey" in preset ? (preset.apiKey as string) : null) || null,
+    customHeaders: preset.customHeaders ?? null,
     // Titles need only a few tokens; retain the existing 4K task cap even when
     // the selected model advertises a much larger output budget.
     maxTokens: Math.min(effectivePreset.maxTokens ?? 4_096, 4_096),

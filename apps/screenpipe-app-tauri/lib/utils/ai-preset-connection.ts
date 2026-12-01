@@ -28,6 +28,22 @@ export interface AiPresetConnectionTestResult {
   reply: string;
 }
 
+/** Default base URL of the OpenCode Go OpenAI-compatible gateway. */
+export const OPENCODE_GO_BASE_URL =
+  "https://opencode.ai/inference/go/openai/v1";
+
+/**
+ * Fresh session id for one connection probe. Each probe is its own throwaway
+ * OpenCode session, so this must not be shared between calls.
+ */
+export function diagnosticSessionId(): string {
+  const suffix =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `diag_${suffix}`;
+}
+
 const endpointForPreset = (preset: AiPresetConnectionInput): string => {
   switch (preset.provider) {
     case "openai":
@@ -38,25 +54,102 @@ const endpointForPreset = (preset: AiPresetConnectionInput): string => {
       return aiEndpointUrl(preset.url || "http://localhost:11434/v1", "chat/completions");
     case "custom":
       return aiEndpointUrl(preset.url, "chat/completions");
+    case "opencode-go":
+      return aiEndpointUrl(
+        preset.url || OPENCODE_GO_BASE_URL,
+        "chat/completions",
+      );
     default:
       throw new Error("This provider does not use a BYOK connection test");
   }
 };
 
-const headersForPreset = (
+/**
+ * Merge the preset's own headers with the ones the provider needs.
+ *
+ * Same rules as the Rust side (`resolve_provider_headers` in
+ * screenpipe-core/src/agents/pi.rs): `${session_id}` expands to the session id,
+ * and `opencode-go` gets `x-opencode-session: ses_<id>` plus a `screenpipe`
+ * user agent unless the user already configured those headers. A manual
+ * header always wins, including one written in different casing.
+ */
+export const headersForPreset = (
   preset: AiPresetConnectionInput,
+  sessionId: string = diagnosticSessionId(),
 ): Record<string, string> => {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
+  const hasHeader = (name: string) =>
+    Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+
+  for (const [rawKey, value] of Object.entries(preset.customHeaders || {})) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    headers[key] = value.split("${session_id}").join(sessionId);
+  }
+
   if (preset.provider === "anthropic") {
     if (preset.apiKey) headers["x-api-key"] = preset.apiKey;
     headers["anthropic-version"] = "2023-06-01";
     headers["anthropic-dangerous-direct-browser-access"] = "true";
-  } else if (preset.apiKey) {
+    return headers;
+  }
+
+  if (preset.apiKey) {
     headers.Authorization = `Bearer ${preset.apiKey}`;
   }
+  if (preset.provider === "opencode-go") {
+    if (!hasHeader("x-opencode-session")) {
+      headers["x-opencode-session"] = `ses_${sessionId}`;
+    }
+    if (!hasHeader("user-agent")) {
+      headers["User-Agent"] = "screenpipe";
+    }
+  }
   return headers;
+};
+
+/** Serialize custom headers for the JSON editor; an empty map renders blank. */
+export const customHeadersToText = (
+  headers: Record<string, string> | null | undefined,
+): string =>
+  Object.keys(headers || {}).length > 0 ? JSON.stringify(headers, null, 2) : "";
+
+/**
+ * Parse the custom-headers editor.
+ *
+ * Blank clears the map; anything that is not a JSON object of string values is
+ * rejected with a user-facing message so a half-typed object never overwrites
+ * the headers already saved on the preset.
+ */
+export const parseCustomHeadersText = (
+  text: string,
+):
+  | { ok: true; value: Record<string, string> | null }
+  | { ok: false; error: string } => {
+  const trimmed = text.trim();
+  if (!trimmed) return { ok: true, value: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: "Headers must be valid JSON" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "Headers must be a JSON object" };
+  }
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!key.trim()) {
+      return { ok: false, error: "Header names cannot be empty" };
+    }
+    if (typeof value !== "string") {
+      return { ok: false, error: `Header "${key}" must be a string` };
+    }
+    headers[key.trim()] = value;
+  }
+  return { ok: true, value: Object.keys(headers).length > 0 ? headers : null };
 };
 
 const errorFromResponse = async (response: Response): Promise<Error> => {

@@ -89,6 +89,7 @@ const OWN_ACCOUNT_PROVIDER_NAMES: Record<string, string> = {
   "openai-chatgpt": "ChatGPT",
   anthropic: "Anthropic",
   custom: "custom provider",
+  "opencode-go": "OpenCode Go",
 };
 
 /**

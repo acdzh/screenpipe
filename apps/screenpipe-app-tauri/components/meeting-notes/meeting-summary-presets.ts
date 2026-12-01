@@ -26,6 +26,8 @@ interface SummaryPresetLike {
   id: string;
   provider: string;
   defaultPreset: boolean;
+  /** Extra provider headers, carried through to the pipe run untouched. */
+  customHeaders?: Record<string, string> | null;
 }
 
 /**
