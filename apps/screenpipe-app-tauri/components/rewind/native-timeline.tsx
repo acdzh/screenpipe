@@ -119,6 +119,24 @@ export function buildNativeSelectionChatPrefill(
   };
 }
 
+/**
+ * Chat prefill for the native transcript panel's summarize button.
+ *
+ * The Swift side sends the transcript it is showing, so the request describes
+ * exactly what the user read rather than re-querying the API for a range whose
+ * boundaries the webview does not know.
+ */
+export function buildNativeTranscriptSummaryPrefill(
+  transcript: string,
+): { context: string; prompt: string } | null {
+  const text = transcript.trim();
+  if (!text) return null;
+  return {
+    context: `Transcript:\n${text}`,
+    prompt: "Summarize this transcript and list the action items. ",
+  };
+}
+
 export function parseTimelineDay(day: string): Date | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
   if (!match) return null;
@@ -193,6 +211,31 @@ export function NativeTimelineBridge({
       }),
       listen("timeline-return-to-activity", () => {
         onReturnToActivity?.();
+      }),
+      listen("timeline-copy-transcript", () => {
+        toast({ title: ui("transcript copied") });
+      }),
+      listen<string>("timeline-summarize-transcript", (event) => {
+        const transcript = String(event.payload ?? "").trim();
+        if (!transcript) return;
+        const prefill = buildNativeTranscriptSummaryPrefill(transcript);
+        if (!prefill) return;
+        void showChatWithPrefill({
+          ...prefill,
+          source: "timeline",
+        })
+          .then(() => {
+            posthog.capture("timeline_transcript_summarized", {
+              transcript_chars: transcript.length,
+              native_timeline: true,
+            });
+          })
+          .catch((error) => {
+            console.error(
+              "failed to open chat for native timeline transcript",
+              error,
+            );
+          });
       }),
       listen<string | NativeTimelineDailySummaryRequest>(
         "timeline-open-daily-summary",

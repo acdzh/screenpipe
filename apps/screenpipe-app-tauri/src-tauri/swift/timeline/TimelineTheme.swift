@@ -85,16 +85,28 @@ enum TimelineTheme {
 /// The square-cornered bordered pill every timeline control uses.
 struct TimelineControlStyle: ButtonStyle {
     var isActive = false
+    /// A custom style bypasses SwiftUI's automatic disabled dimming, so a
+    /// disabled control looked identical to an enabled one. The playback group
+    /// now stays on screen when there is no audio nearby and relies on that
+    /// difference being visible.
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(TimelineTheme.labelFont)
             .padding(.horizontal, 8)
             .frame(height: 28)
-            .background(isActive ? TimelineTheme.foreground : Color.clear)
-            .foregroundStyle(isActive ? TimelineTheme.ink : TimelineTheme.foreground)
-            .overlay(Rectangle().stroke(TimelineTheme.border, lineWidth: 1))
-            .opacity(configuration.isPressed ? 0.7 : 1)
+            .background(isActive && isEnabled ? TimelineTheme.foreground : Color.clear)
+            .foregroundStyle(
+                isActive && isEnabled ? TimelineTheme.ink : TimelineTheme.foreground
+            )
+            .overlay(
+                Rectangle().stroke(
+                    isEnabled ? TimelineTheme.border : TimelineTheme.trace.opacity(0.35),
+                    lineWidth: 1
+                )
+            )
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.35)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
             .timelinePointerCursor()
     }

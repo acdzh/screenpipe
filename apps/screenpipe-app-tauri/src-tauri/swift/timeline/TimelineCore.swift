@@ -1064,11 +1064,132 @@ enum TimelineNavigation {
         }
     }
 
-    /// Closest frame to a wall-clock instant, used by search and deep links.
+    /// Closest frame to a wall-clock instant, used by search, deep links and
+    /// the 30 Hz playback clock.
+    ///
+    /// Frames are newest-first, so `date(i)` decreases with `i`. That makes the
+    /// nearest row a binary search rather than a scan of the whole loaded
+    /// window: a full day is 2,500 rows and playback calls this 30 times a
+    /// second.
     static func indexNearest(
         _ target: Date,
         in frames: [StreamTimeSeriesResponse],
         sameLocalDay: Bool = false
+    ) -> Int? {
+        guard !frames.isEmpty else { return nil }
+        var lower = 0
+        var upper = frames.count - 1
+        if sameLocalDay {
+            guard let day = Calendar.current.dateInterval(of: .day, for: target),
+                  let inside = firstIndex(in: frames, where: { $0 < day.end }),
+                  let insideDate = TimelineFrames.date(of: frames[inside]),
+                  insideDate >= day.start else { return nil }
+            lower = inside
+            upper = firstIndex(in: frames, where: { $0 < day.start })
+                .map { $0 - 1 } ?? frames.count - 1
+            guard lower <= upper else { return nil }
+        }
+
+        // First row in [lower, upper] that is not newer than the target.
+        var low = lower
+        var high = upper
+        var pivot: Int?
+        while low <= high {
+            let mid = low + (high - low) / 2
+            guard let date = TimelineFrames.date(of: frames[mid]) else {
+                // The ordering assumption does not hold for this window, so
+                // fall back to the scan that skips unparsable rows.
+                return nearestByScan(target, in: frames, sameLocalDay: sameLocalDay)
+            }
+            if date <= target {
+                pivot = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+
+        // Only the pivot and its newer neighbour can be closest. With no pivot
+        // every row is newer than the target, so the oldest row in range is the
+        // closest one.
+        var candidates: [Int] = []
+        if let pivot {
+            candidates.append(pivot)
+            if pivot - 1 >= lower {
+                candidates.append(pivot - 1)
+            }
+        } else {
+            candidates.append(upper)
+        }
+        var best: Int?
+        var bestDelta = Double.greatestFiniteMagnitude
+        for candidate in candidates {
+            guard frames.indices.contains(candidate),
+                  let date = TimelineFrames.date(of: frames[candidate]) else { continue }
+            let delta = abs(date.timeIntervalSince(target))
+            if delta < bestDelta {
+                bestDelta = delta
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    /// First index whose timestamp is not newer than `target`, assuming the
+    /// newest-first ordering. Returns `frames.count` when every row is newer.
+    static func firstIndexAtOrBefore(
+        _ target: Date,
+        in frames: [StreamTimeSeriesResponse]
+    ) -> Int? {
+        guard !frames.isEmpty else { return nil }
+        var low = 0
+        var high = frames.count - 1
+        var found: Int?
+        while low <= high {
+            let mid = low + (high - low) / 2
+            guard let date = TimelineFrames.date(of: frames[mid]) else {
+                return frames.firstIndex { frame in
+                    guard let d = TimelineFrames.date(of: frame) else { return false }
+                    return d <= target
+                }
+            }
+            if date <= target {
+                found = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+        return found ?? frames.count
+    }
+
+    /// First index whose date satisfies `predicate`. Assumes the dates are in
+    /// descending order, so the predicate is false then true across the array.
+    private static func firstIndex(
+        in frames: [StreamTimeSeriesResponse],
+        where predicate: (Date) -> Bool
+    ) -> Int? {
+        var low = 0
+        var high = frames.count - 1
+        var found: Int?
+        while low <= high {
+            let mid = low + (high - low) / 2
+            guard let date = TimelineFrames.date(of: frames[mid]) else { return nil }
+            if predicate(date) {
+                found = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+        return found
+    }
+
+    /// Ordered fallback, used only when a timestamp fails to parse.
+    private static func nearestByScan(
+        _ target: Date,
+        in frames: [StreamTimeSeriesResponse],
+        sameLocalDay: Bool
     ) -> Int? {
         var best: Int?
         var bestDelta = Double.greatestFiniteMagnitude
@@ -1548,41 +1669,65 @@ enum TimelineAudio {
     }
 
     /// Recording start parsed from `..._YYYY-MM-DD_HH-MM-SS.ext`, read as UTC.
+    ///
+    /// The recorder appends `-<n>` when two chunks of the same device start in
+    /// the same second (`..._19-17-33-1.mp4`). Those files are ordinary
+    /// recordings, so the suffix is skipped rather than treated as a parse
+    /// failure — falling back to the frame timestamp would place the segment
+    /// seconds off and make audio appear or disappear depending on rounding.
     static func recordingStart(fromFilename path: String) -> Date? {
         let name = (path as NSString).lastPathComponent
         let stem = (name as NSString).deletingPathExtension
-        let stemBytes = Array(stem.utf8)
-        guard stemBytes.count >= 20, stemBytes[stemBytes.count - 20] == 95 else { return nil }
-        let bytes = Array(stemBytes.suffix(19))
-        guard
-              bytes[4] == 45, bytes[7] == 45, bytes[10] == 95,
-              bytes[13] == 45, bytes[16] == 45 else { return nil }
+        let bytes = Array(stem.utf8)
+        guard bytes.count >= 20 else { return nil }
 
-        func number(_ range: Range<Int>) -> Int? {
-            var value = 0
-            for index in range {
-                let byte = bytes[index]
-                guard byte >= 48, byte <= 57 else { return nil }
-                value = value * 10 + Int(byte - 48)
+        // `_YYYY-MM-DD_HH-MM-SS` is 20 bytes; everything after it must be
+        // empty or a `-<digits>` de-duplication suffix.
+        for start in stride(from: bytes.count - 20, through: 0, by: -1) {
+            guard bytes[start] == 95 else { continue }
+            let stamp = Array(bytes[(start + 1)..<(start + 20)])
+            guard
+                stamp[4] == 45, stamp[7] == 45, stamp[10] == 95,
+                stamp[13] == 45, stamp[16] == 45 else { continue }
+            let suffix = bytes[(start + 20)...]
+            guard isDedupeSuffix(suffix) else { continue }
+
+            func number(_ range: Range<Int>) -> Int? {
+                var value = 0
+                for index in range {
+                    let byte = stamp[index]
+                    guard byte >= 48, byte <= 57 else { return nil }
+                    value = value * 10 + Int(byte - 48)
+                }
+                return value
             }
-            return value
-        }
 
-        guard let year = number(0..<4),
-              let month = number(5..<7),
-              let day = number(8..<10),
-              let hour = number(11..<13),
-              let minute = number(14..<16),
-              let second = number(17..<19) else { return nil }
-        return utcCalendar.date(from: DateComponents(
-            timeZone: TimeZone(secondsFromGMT: 0),
-            year: year,
-            month: month,
-            day: day,
-            hour: hour,
-            minute: minute,
-            second: second
-        ))
+            guard let year = number(0..<4),
+                  let month = number(5..<7),
+                  let day = number(8..<10),
+                  let hour = number(11..<13),
+                  let minute = number(14..<16),
+                  let second = number(17..<19) else { continue }
+            return utcCalendar.date(from: DateComponents(
+                timeZone: TimeZone(secondsFromGMT: 0),
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute,
+                second: second
+            ))
+        }
+        return nil
+    }
+
+    /// Empty, or `-` followed by one or more ASCII digits.
+    private static func isDedupeSuffix(_ suffix: ArraySlice<UInt8>) -> Bool {
+        guard let first = suffix.first else { return true }
+        guard first == 45 else { return false }
+        let digits = suffix.dropFirst()
+        guard !digits.isEmpty else { return false }
+        return digits.allSatisfy { $0 >= 48 && $0 <= 57 }
     }
 
     /// Master clock: `start + elapsedWall * speed`.

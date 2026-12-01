@@ -196,14 +196,15 @@ struct TimelineTranscriptPanel: View {
                 .font(.system(size: 11, weight: .semibold))
             Spacer()
             Button {
-                model.emitAction("copy_transcript")
+                model.emitAction("copy_transcript:\(transcriptText)")
             } label: {
                 Image(systemName: "doc.on.doc").font(.system(size: 11))
             }
             .buttonStyle(TimelinePlainButtonStyle())
-            .help(uiText("copy transcript"))
+            .disabled(entries.isEmpty)
+            .help(entries.isEmpty ? uiText("no transcription to copy") : uiText("copy transcript"))
             Button {
-                model.emitAction("summarize_transcript")
+                model.emitAction("summarize_transcript:\(transcriptText)")
             } label: {
                 Image(systemName: "sparkles").font(.system(size: 11))
             }
@@ -280,6 +281,16 @@ struct TimelineTranscriptPanel: View {
             return uiText("meeting · {value1} seg", ["value1": String(describing: meeting.entryCount)])
         }
         return uiText("audio")
+    }
+
+    /// The visible transcript as plain text: one `time speaker: line` per entry,
+    /// in reading order. Both the summarize request and any copy fallback use
+    /// exactly what is on screen.
+    private var transcriptText: String {
+        entries.map { entry in
+            let clock = TimelineTheme.playheadFormatter.string(from: entry.date)
+            return "\(clock) \(entry.speaker): \(entry.text)"
+        }.joined(separator: "\n")
     }
 
     /// The playhead sitting inside a detected call switches this to the whole

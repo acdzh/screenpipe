@@ -50,6 +50,16 @@ struct ScrubberLayout {
 struct TimelineScrubberView: View {
     @ObservedObject private var uiLocalization = UILocalization.shared
     @ObservedObject var model: TimelineViewModel
+    /// Hover is a separate observable so pointer movement repaints only this
+    /// strip and the hover preview, not the whole timeline body.
+    @ObservedObject var hover: TimelineHoverModel
+
+    /// Defaults to the model's hover object, so a caller that only has the
+    /// model (a preview, a test, a new call site) still wires the same state.
+    init(model: TimelineViewModel, hover: TimelineHoverModel? = nil) {
+        self.model = model
+        self._hover = ObservedObject(wrappedValue: hover ?? model.hover)
+    }
 
     /// Room above the bars for the audio rail, hour ticks and memory markers.
     private let topPadding: CGFloat = 60
@@ -106,11 +116,9 @@ struct TimelineScrubberView: View {
             switch phase {
             case .active(let point):
                 let index = layout.globalIndex(atX: point.x - offset)
-                model.hoveredIndex = index
-                model.hoveredScrubberX = point.x
+                hover.update(index: index, x: point.x)
             case .ended:
-                model.hoveredIndex = nil
-                model.hoveredScrubberX = nil
+                hover.clear()
             }
         }
     }
@@ -309,6 +317,7 @@ struct TimelineScrubberView: View {
                 if dragAnchor == nil {
                     dragAnchor = index
                     hasDragMoved = false
+                    model.beginScrub()
                     model.activePopoverGroupIndex = nil
                 } else if index != dragAnchor {
                     hasDragMoved = true
@@ -320,6 +329,7 @@ struct TimelineScrubberView: View {
                     dragAnchor = nil
                     hasDragMoved = false
                 }
+                model.endScrub()
                 guard let anchor = dragAnchor else { return }
                 if !hasDragMoved {
                     // A press with no movement is a click: jump, do not select.

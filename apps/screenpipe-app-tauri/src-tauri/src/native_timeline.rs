@@ -198,6 +198,10 @@ pub enum TimelineAction {
     OpenRecordingSettings,
     CopyFrame { frame_id: String },
     CopyText,
+    /// Copy the transcript currently shown in the native transcript panel.
+    CopyTranscript { text: String },
+    /// Open Chat with a summary request for that transcript.
+    SummarizeTranscript { text: String },
     AskAiSelection { selection: TimelineSelectionContext },
     ExportVideoSelection { selection: TimelineExportSelection },
     ApplyTag { tag: String },
@@ -261,6 +265,12 @@ impl TimelineAction {
                 frame_id: id.to_string(),
             },
             ("copy_text", _) => Self::CopyText,
+            ("copy_transcript", Some(text)) => Self::CopyTranscript {
+                text: text.to_string(),
+            },
+            ("summarize_transcript", Some(text)) => Self::SummarizeTranscript {
+                text: text.to_string(),
+            },
             ("ask_ai_selection", Some(payload)) => {
                 match serde_json::from_str::<TimelineSelectionContext>(payload) {
                     Ok(selection) => Self::AskAiSelection { selection },
@@ -627,6 +637,33 @@ mod tests {
                     start: "2026-08-16T22:00:00Z".to_string(),
                     end: "2026-08-16T22:05:00Z".to_string(),
                 }
+            }
+        );
+    }
+
+    /// The transcript panel sends the text it is showing, which contains
+    /// newlines and colons; only the first colon separates name from payload.
+    #[test]
+    fn parses_transcript_actions_with_multiline_text() {
+        let transcript = "12:00 Ada: hello\n12:05 You: hi there";
+        assert_eq!(
+            TimelineAction::parse(&format!("copy_transcript:{}", transcript)),
+            TimelineAction::CopyTranscript {
+                text: transcript.to_string()
+            }
+        );
+        assert_eq!(
+            TimelineAction::parse(&format!("summarize_transcript:{}", transcript)),
+            TimelineAction::SummarizeTranscript {
+                text: transcript.to_string()
+            }
+        );
+        // Without a payload there is nothing to copy or summarize, so it is
+        // forwarded as unknown rather than silently doing nothing.
+        assert_eq!(
+            TimelineAction::parse("copy_transcript"),
+            TimelineAction::Unknown {
+                raw: "copy_transcript".to_string()
             }
         );
     }

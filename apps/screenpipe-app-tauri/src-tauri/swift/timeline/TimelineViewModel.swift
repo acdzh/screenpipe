@@ -49,25 +49,62 @@ actor FrameImageLoader {
         case unavailable
     }
 
+    /// One open video file. `AVURLAsset` loads its duration and track list once
+    /// per file; rebuilding it for every seek made scrubbing a decode plus two
+    /// `load(...)` round trips. The image generator is per request instead of
+    /// per file: seeking is cancellable and the actor can interleave two seeks
+    /// across an `await`, so sharing one generator would make one scrub cancel
+    /// the other.
+    private struct VideoSource {
+        var asset: AVURLAsset
+        var duration: Double
+        var timeScale: CMTimeScale
+    }
+
     private let rest: TimelineRESTClient
     private var failedChunks: [String: Date] = [:]
     private var calibratedFPS: [String: Double] = [:]
     private var cache: [String: NSImage] = [:]
+    /// Least-recently-used order, oldest first.
     private var cacheOrder: [String] = []
+    private var sources: [String: VideoSource] = [:]
+    private var sourceOrder: [String] = []
+    /// Cache keys with a background decode already queued.
+    private var prefetching: Set<String> = []
 
     static let failedChunkTTL: TimeInterval = 30
-    static let cacheLimit = 40
+    /// A day of frames at one image every ten seconds is ~8,600 rows; 200
+    /// decoded stills is a few hundred MB at most and covers the viewport plus
+    /// both prefetch windows without re-decoding during a scrub.
+    static let cacheLimit = 200
+    /// Open video files are far more expensive than decoded stills, so fewer
+    /// are kept: a scrub stays inside one or two chunks.
+    static let sourceLimit = 12
+    /// How far a scrub-time seek may miss before it counts as a wrong frame.
+    static let scrubTolerance: TimeInterval = 0.15
+    /// Rows either side of the playhead that are decoded ahead of time.
+    static let prefetchRadius = 4
 
     init(rest: TimelineRESTClient) {
         self.rest = rest
     }
 
-    func image(for frame: StreamTimeSeriesResponse, deviceIndex: Int = 0) async -> NSImage? {
+    /// - Parameter exact: `false` while the user is dragging the scrubber, which
+    ///   allows a tolerance so the frame comes out immediately; `true` once the
+    ///   drag settles and the exact frame is worth a second decode.
+    func image(
+        for frame: StreamTimeSeriesResponse,
+        deviceIndex: Int = 0,
+        exact: Bool = true
+    ) async -> NSImage? {
         guard !Task.isCancelled else { return nil }
         guard frame.devices.indices.contains(deviceIndex) else { return nil }
         let device = frame.devices[deviceIndex]
         let key = "\(device.frameId)@\(frame.timestamp)"
-        if let cached = cache[key] { return cached }
+        if let cached = cache[key] {
+            touch(key)
+            return cached
+        }
 
         var image: NSImage?
         switch FrameImageSource.resolve(for: frame, deviceIndex: deviceIndex) {
@@ -78,7 +115,7 @@ actor FrameImageLoader {
             }
         case .videoChunk(let url, let offset, let fps):
             if !Task.isCancelled, !isChunkFailed(url.path) {
-                switch await videoFrame(url: url, offsetIndex: offset, fps: fps) {
+                switch await videoFrame(url: url, offsetIndex: offset, fps: fps, exact: exact) {
                 case .image(let decoded):
                     image = decoded
                 case .mismatchedSample:
@@ -100,8 +137,50 @@ actor FrameImageLoader {
         }
 
         guard !Task.isCancelled else { return nil }
-        if let image { store(image, for: key) }
+        if let image {
+            store(image, for: key)
+        }
         return image
+    }
+
+    /// Decodes the frames around `index` without competing with the frame the
+    /// user is actually waiting for. Callers ignore the result; the point is
+    /// that the neighbours are already in the cache when the playhead reaches
+    /// them.
+    func prefetch(
+        frames: [StreamTimeSeriesResponse],
+        around index: Int,
+        deviceIndex: Int = 0,
+        radius: Int = FrameImageLoader.prefetchRadius
+    ) {
+        guard frames.indices.contains(index), radius > 0 else { return }
+        let lower = max(0, index - radius)
+        let upper = min(frames.count - 1, index + radius)
+        guard lower <= upper else { return }
+        for neighbour in lower...upper where neighbour != index {
+            let frame = frames[neighbour]
+            let key = cacheKey(for: frame, deviceIndex: deviceIndex)
+            // Playback calls this 30 times a second; without the in-flight set
+            // the same handful of neighbours would be queued over and over.
+            guard !key.isEmpty, cache[key] == nil, !prefetching.contains(key) else { continue }
+            prefetching.insert(key)
+            Task(priority: .background) { [weak self] in
+                _ = await self?.image(for: frame, deviceIndex: deviceIndex)
+                await self?.finishPrefetch(key)
+            }
+        }
+    }
+
+    private func finishPrefetch(_ key: String) {
+        prefetching.remove(key)
+    }
+
+    /// The cache identity of one device row, shared by `image` and `prefetch`
+    /// so a prefetched frame is actually reused instead of decoded twice.
+    private func cacheKey(for frame: StreamTimeSeriesResponse, deviceIndex: Int) -> String {
+        guard frame.devices.indices.contains(deviceIndex) else { return "" }
+        let device = frame.devices[deviceIndex]
+        return "\(device.frameId)@\(frame.timestamp)"
     }
 
     func thumbnail(frameId: String, width: Int = 384) async -> NSImage? {
@@ -117,36 +196,35 @@ actor FrameImageLoader {
     /// Native equivalent of the webview's `<video>` seek: decode one frame at
     /// `offset_index / fps`, calibrating fps against the real duration when the
     /// server's value would overshoot.
-    private func videoFrame(url: URL, offsetIndex: Int, fps: Double) async -> VideoFrameResult {
-        let asset = AVURLAsset(url: url)
-        guard let duration = try? await asset.load(.duration) else { return .unavailable }
-        let seconds = CMTimeGetSeconds(duration)
-        guard seconds.isFinite, seconds > 0 else { return .unavailable }
-
-        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
-              let track = tracks.first else { return .unavailable }
-        let naturalTimeScale = (try? await track.load(.naturalTimeScale)) ?? duration.timescale
-        guard naturalTimeScale > 0 else { return .unavailable }
+    private func videoFrame(
+        url: URL,
+        offsetIndex: Int,
+        fps: Double,
+        exact: Bool
+    ) async -> VideoFrameResult {
+        guard let source = await videoSource(url: url) else { return .unavailable }
+        let seconds = source.duration
 
         let effective = effectiveFPS(path: url.path, offsetIndex: offsetIndex, serverFPS: fps, duration: seconds)
         let target = min(Double(offsetIndex) / max(effective, 0.0001), seconds - 0.01)
 
-        let generator = AVAssetImageGenerator(asset: asset)
+        let generator = AVAssetImageGenerator(asset: source.asset)
         generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
+        let tolerance = exact ? CMTime.zero : CMTime(seconds: Self.scrubTolerance, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
         // Compact captures use a source-specific timebase. Quantizing every
         // seek to 1/600 s can put the request one tick before the target sample,
         // making AVFoundation return the previous frame even at zero tolerance.
-        let targetTicks = (max(0, target) * Double(naturalTimeScale)).rounded()
-        let time = CMTime(value: Int64(targetTicks), timescale: naturalTimeScale)
+        let targetTicks = (max(0, target) * Double(source.timeScale)).rounded()
+        let time = CMTime(value: Int64(targetTicks), timescale: source.timeScale)
+        let maximumDrift = exact ? 0.5 / max(effective, 0.0001) : Self.scrubTolerance + 0.5 / max(effective, 0.0001)
         return await withTaskCancellationHandler {
             guard !Task.isCancelled,
                   let result = try? await generator.image(at: time),
                   !Task.isCancelled else { return .unavailable }
             let actual = CMTimeGetSeconds(result.actualTime)
             let requested = CMTimeGetSeconds(time)
-            let maximumDrift = 0.5 / max(effective, 0.0001)
             guard actual.isFinite,
                   requested.isFinite,
                   abs(actual - requested) < maximumDrift else {
@@ -157,6 +235,32 @@ actor FrameImageLoader {
         } onCancel: {
             generator.cancelAllCGImageGeneration()
         }
+    }
+
+    /// The cached asset for one file, loading duration and track timebase on
+    /// first use.
+    private func videoSource(url: URL) async -> VideoSource? {
+        if let cached = sources[url.path] {
+            touchSource(url.path)
+            return cached
+        }
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration) else { return nil }
+        let seconds = CMTimeGetSeconds(duration)
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+              let track = tracks.first else { return nil }
+        let naturalTimeScale = (try? await track.load(.naturalTimeScale)) ?? duration.timescale
+        guard naturalTimeScale > 0 else { return nil }
+        guard !Task.isCancelled else { return nil }
+
+        let source = VideoSource(
+            asset: asset,
+            duration: seconds,
+            timeScale: naturalTimeScale
+        )
+        storeSource(source, for: url.path)
+        return source
     }
 
     /// Trust the server's fps when the implied seek lands inside the clip;
@@ -190,13 +294,74 @@ actor FrameImageLoader {
     }
 
     private func store(_ image: NSImage, for key: String) {
-        if cache[key] == nil { cacheOrder.append(key) }
+        if cache[key] == nil {
+            cacheOrder.append(key)
+        } else if let index = cacheOrder.firstIndex(of: key) {
+            cacheOrder.remove(at: index)
+            cacheOrder.append(key)
+        }
         cache[key] = image
         while cacheOrder.count > Self.cacheLimit {
             let evicted = cacheOrder.removeFirst()
             cache[evicted] = nil
         }
     }
+
+    private func touch(_ key: String) {
+        guard let index = cacheOrder.firstIndex(of: key) else { return }
+        cacheOrder.remove(at: index)
+        cacheOrder.append(key)
+    }
+
+    private func storeSource(_ source: VideoSource, for path: String) {
+        sources[path] = source
+        sourceOrder.removeAll { $0 == path }
+        sourceOrder.append(path)
+        while sourceOrder.count > Self.sourceLimit {
+            let evicted = sourceOrder.removeFirst()
+            sources[evicted] = nil
+        }
+    }
+
+    private func touchSource(_ path: String) {
+        guard let index = sourceOrder.firstIndex(of: path) else { return }
+        sourceOrder.remove(at: index)
+        sourceOrder.append(path)
+    }
+}
+
+// MARK: - Hover state
+
+/// Pointer hover, kept out of `TimelineViewModel` on purpose.
+///
+/// Moving the mouse across the scrubber updates this many times a second. It
+/// lived on the view model first, so every hover tick invalidated the whole
+/// `TimelineRootView` body — canvas, control bar, filter rail, subtitles — for a
+/// change only the scrubber and the hover preview can see.
+@MainActor
+final class TimelineHoverModel: ObservableObject {
+    /// Row index under the cursor, nil when the cursor left the strip.
+    @Published var hoveredIndex: Int?
+    /// Cursor x inside the scrubber, used to place the preview card.
+    @Published var hoveredScrubberX: CGFloat?
+
+    func update(index: Int?, x: CGFloat?) {
+        if hoveredIndex != index { hoveredIndex = index }
+        if hoveredScrubberX != x { hoveredScrubberX = x }
+    }
+
+    func clear() {
+        update(index: nil, x: nil)
+    }
+}
+
+// MARK: - View mode
+
+/// Which frames the canvas shows: one screen at the playhead, or every known
+/// display side by side at the same instant.
+enum TimelineViewMode: Equatable {
+    case single
+    case multiMonitor
 }
 
 // MARK: - View model
@@ -254,13 +419,28 @@ final class TimelineViewModel: ObservableObject {
     @Published var showAudioTranscript = false
     @Published var showSubtitles = true
     @Published var activePopoverGroupIndex: Int?
-    @Published var hoveredIndex: Int?
-    @Published var hoveredScrubberX: CGFloat?
+    /// Pointer hover lives on this separate observable so mouse movement over
+    /// the scrubber does not re-evaluate the root view's whole body.
+    let hover = TimelineHoverModel()
 
     // Playback
     @Published private(set) var isPlaying = false
     @Published var playbackSpeed: Double = 1
     @Published private(set) var mutedDevices: Set<String> = []
+    /// Mirrors `TimelineAudioPlayer.lastPlaybackError` so the control bar can
+    /// show why a play press produced no sound.
+    @Published private(set) var lastPlaybackError: String?
+
+    // Multi-monitor
+    /// Single screen at the playhead, or every known display side by side.
+    @Published var viewMode: TimelineViewMode = .single {
+        didSet {
+            guard viewMode != oldValue else { return }
+            refreshMultiMonitorImages()
+        }
+    }
+    /// Decoded frames for the multi-monitor grid, keyed by `deviceId`.
+    @Published private(set) var multiMonitorImages: [String: NSImage] = [:]
 
     private(set) var config: TimelineAPIConfig
     private var rest: TimelineRESTClient
@@ -339,7 +519,23 @@ final class TimelineViewModel: ObservableObject {
     private var cachedAllGroupsGeneration = -1
     private var cachedGroups: [TimelineAppGroup] = []
     private var cachedGroupsKey: String = ""
+    private var cachedMonitors: [String] = []
+    private var cachedMonitorsGeneration = -1
     private var lastAdjacentLoad = Date.distantPast
+    /// Last index at which playback refreshed tags and the adjacent day.
+    private var lastPlaybackTagRefreshIndex = Int.min / 2
+    /// True while a scrub drag is in flight; the image load uses the tolerant
+    /// seek then, and `endScrub` asks for the exact frame afterwards.
+    private(set) var isScrubbing = false
+    /// How far the playhead must travel before playback repeats the expensive
+    /// per-index work. A day of frames is roughly ten seconds apart, so 25 rows
+    /// is a few minutes of playback.
+    private static let playbackRefreshStride = 25
+    /// Debounce for the exact-frame pass after a scrub settles.
+    private var scrubSettleWorkItem: DispatchWorkItem?
+    private static let scrubSettleDelay: TimeInterval = 0.12
+    /// Guards the async multi-monitor decode against out-of-order results.
+    private var multiMonitorToken = 0
 
     /// Container width, published by the scrubber so the viewport can size
     /// itself the same way the webview's `clientWidth` did.
@@ -397,6 +593,11 @@ final class TimelineViewModel: ObservableObject {
         pendingAdjacentAnchor = nil
         pendingDayAnchor = nil
         isLoadingImage = false
+        isScrubbing = false
+        scrubSettleWorkItem?.cancel()
+        scrubSettleWorkItem = nil
+        multiMonitorToken &+= 1
+        multiMonitorImages = [:]
     }
 
     /// Rebind an already-mounted native timeline to the API configuration the
@@ -653,6 +854,7 @@ final class TimelineViewModel: ObservableObject {
         }
 
         fetchTagsForViewport()
+        refreshMultiMonitorIfNeeded()
         if resolvedPendingSearch {
             requestDay(currentDate)
         }
@@ -858,8 +1060,178 @@ final class TimelineViewModel: ObservableObject {
         return frame.devices[index].frameId
     }
 
+    /// Same as `displayFrameId`; named for the copy shortcut, which must use the
+    /// focused display rather than the row's first device.
+    var displayDeviceFrameId: String? { displayFrameId }
+
+    /// OCR text of the display whose pixels are on screen.
+    var displayDeviceText: String? {
+        guard let frame = displayFrame,
+              let index = displayDeviceIndex,
+              frame.devices.indices.contains(index) else { return nil }
+        return frame.devices[index].metadata.text
+    }
+
     var currentTimestamp: Date? {
         currentFrame.flatMap { TimelineFrames.date(of: $0) }
+    }
+
+    // MARK: Multi-monitor
+
+    /// Every display that has produced a frame in the loaded window, sorted so
+    /// the grid order is stable between flushes.
+    ///
+    /// Derived from the whole loaded day, so it is memoized per frame
+    /// generation: the control bar and the canvas both read it on every body
+    /// evaluation, and a day is thousands of rows.
+    var availableMonitors: [String] {
+        if cachedMonitorsGeneration == framesGeneration {
+            return cachedMonitors
+        }
+        var seen = Set<String>()
+        for frame in frames {
+            for device in frame.devices where !device.deviceId.isEmpty {
+                seen.insert(device.deviceId)
+            }
+        }
+        let monitors = seen.sorted()
+        cachedMonitors = monitors
+        cachedMonitorsGeneration = framesGeneration
+        return monitors
+    }
+
+    /// The nearest frame per display at the playhead instant.
+    ///
+    /// Rows are time-series points that may not contain every monitor, so each
+    /// display is resolved independently: the closest frame for that device
+    /// within `windowSeconds`, preferring one at or before the anchor so the
+    /// grid never shows a future screenshot next to a current one.
+    func multiMonitorFrames(
+        windowSeconds: TimeInterval = 15
+    ) -> [(deviceId: String, frame: StreamTimeSeriesResponse, deviceIndex: Int, deltaSeconds: TimeInterval)] {
+        guard let anchor = currentTimestamp else { return [] }
+        let monitors = availableMonitors
+        guard !monitors.isEmpty else { return [] }
+        var needed = Set(monitors)
+
+        var resolved: [String: (frame: StreamTimeSeriesResponse, deviceIndex: Int, delta: TimeInterval)] = [:]
+
+        // Split point: first row that is not newer than the anchor. Rows are
+        // newest-first, so everything from here on is in the past.
+        let split = TimelineNavigation.firstIndexAtOrBefore(anchor, in: frames) ?? frames.count
+
+        /// Walks one direction from a start index, claiming unassigned displays
+        /// while the row is still inside the window. The first row that has a
+        /// display is that display's nearest one in this direction.
+        func claim(from start: Int, step: Int) {
+            var index = start
+            while frames.indices.contains(index), !needed.isEmpty {
+                let frame = frames[index]
+                guard let date = TimelineFrames.date(of: frame) else {
+                    index += step
+                    continue
+                }
+                let delta = date.timeIntervalSince(anchor)
+                guard abs(delta) <= windowSeconds else { return }
+                for (deviceIndex, device) in frame.devices.enumerated()
+                where !device.deviceId.isEmpty && needed.contains(device.deviceId) {
+                    resolved[device.deviceId] = (frame, deviceIndex, delta)
+                    needed.remove(device.deviceId)
+                }
+                index += step
+            }
+        }
+
+        // Past first (delta <= 0), then fill any display that only has a frame
+        // slightly after the anchor.
+        claim(from: split, step: 1)
+        claim(from: min(split, frames.count) - 1, step: -1)
+
+        return monitors.compactMap { deviceId -> (
+            deviceId: String,
+            frame: StreamTimeSeriesResponse,
+            deviceIndex: Int,
+            deltaSeconds: TimeInterval
+        )? in
+            guard let entry = resolved[deviceId] else { return nil }
+            return (deviceId, entry.frame, entry.deviceIndex, entry.delta)
+        }
+    }
+
+    /// Loads every display's frame for the current anchor and publishes them
+    /// for the grid. Results from a superseded anchor are dropped.
+    ///
+    /// The loads run one after another rather than in a task group: decoding
+    /// goes through `FrameImageLoader`, which is an actor, so the work already
+    /// serializes — a group would only add concurrency around an already
+    /// serialized decoder, plus a `Sendable` hop for every image.
+    func refreshMultiMonitorImages() {
+        guard viewMode == .multiMonitor else {
+            if !multiMonitorImages.isEmpty { multiMonitorImages = [:] }
+            return
+        }
+        let entries = multiMonitorFrames()
+        guard !entries.isEmpty else {
+            if !multiMonitorImages.isEmpty { multiMonitorImages = [:] }
+            return
+        }
+        multiMonitorToken &+= 1
+        let token = multiMonitorToken
+        let loader = images
+        Task { [weak self] in
+            for entry in entries {
+                guard let image = await loader.image(
+                    for: entry.frame,
+                    deviceIndex: entry.deviceIndex
+                ) else { continue }
+                await MainActor.run {
+                    guard let self, token == self.multiMonitorToken else { return }
+                    self.multiMonitorImages[entry.deviceId] = image
+                }
+            }
+        }
+    }
+
+    /// Recomputes the grid only when it can have changed: the grid is hidden in
+    /// single mode, and playback ticks are expensive enough to skip.
+    private func refreshMultiMonitorIfNeeded() {
+        guard viewMode == .multiMonitor else { return }
+        refreshMultiMonitorImages()
+    }
+
+    /// Switch between one screen and all screens. The `didSet` on `viewMode`
+    /// starts the decodes, so entering the grid is never an empty placeholder
+    /// row.
+    func toggleViewMode() {
+        viewMode = viewMode == .multiMonitor ? .single : .multiMonitor
+    }
+
+    /// Focus one display in single-screen mode. `nil` clears the filter.
+    func focusMonitor(_ deviceId: String?) {
+        filters.deviceId = deviceId
+        viewMode = .single
+        multiMonitorImages = [:]
+        snapToNearestMatch()
+    }
+
+    /// `1`…`4` select the n-th monitor; pressing the same key again returns to
+    /// every monitor. Also leaves multi view, which is what "focus" means.
+    ///
+    /// - Returns: `false` when there is nothing to focus, so the key handler
+    ///   leaves the key to whoever else wants it instead of swallowing it.
+    @discardableResult
+    func toggleMonitor(at index: Int) -> Bool {
+        let monitors = availableMonitors
+        // With a single display there is nothing to focus, and toggling the
+        // filter would just grey the timeline for no visible gain.
+        guard monitors.count > 1, monitors.indices.contains(index) else { return false }
+        let deviceId = monitors[index]
+        if filters.deviceId == deviceId {
+            focusMonitor(nil)
+        } else {
+            focusMonitor(deviceId)
+        }
+        return true
     }
 
     var emptyState: TimelineEmptyState {
@@ -906,7 +1278,12 @@ final class TimelineViewModel: ObservableObject {
     }
 
     private var nearbyAudioSnapshot: TimelineNearbyAudioSnapshot {
-        let key = "\(framesGeneration)|\(currentIndex)"
+        // Keyed by a 30 s bucket rather than the exact index: during playback
+        // the playhead moves every tick, and each distinct index used to rescan
+        // ±200 frames. `framesGeneration` still invalidates it when the window
+        // itself changes.
+        let bucket = Int((currentTimestamp?.timeIntervalSince1970 ?? 0) / 30)
+        let key = "\(framesGeneration)|\(bucket)"
         if key != cachedNearbyAudioKey {
             cachedNearbyAudio = TimelineNearbyAudioSnapshot.build(
                 frames: frames,
@@ -987,7 +1364,7 @@ final class TimelineViewModel: ObservableObject {
 
     // MARK: Playhead
 
-    func setIndex(_ index: Int, pausePlayback: Bool = true) {
+    func setIndex(_ index: Int, pausePlayback: Bool = true, playbackTick: Bool = false) {
         let clamped = min(max(0, index), max(0, frames.count - 1))
         if let preferredFrameId,
            frames.indices.contains(clamped),
@@ -1000,9 +1377,44 @@ final class TimelineViewModel: ObservableObject {
         if let selection, let ts = currentTimestamp, selection.shouldClear(for: ts) {
             self.selection = nil
         }
-        loadCurrentImage()
+        loadCurrentImage(scrubbing: isScrubbing)
+        if playbackTick {
+            // Playback used to run the whole per-index side-effect set on every
+            // 30 Hz tick. Only a threshold crossing pays for it now.
+            if refreshPlaybackSideEffectsIfNeeded(at: clamped) {
+                refreshMultiMonitorIfNeeded()
+            }
+        } else {
+            // A manually moved playhead belongs to a different segment; the old
+            // segment's failure no longer describes what the user is looking at.
+            if lastPlaybackError != nil {
+                lastPlaybackError = nil
+                audioPlayer.clearPlaybackError()
+            }
+            fetchTagsForViewport()
+            loadAdjacentDayIfNeeded()
+            lastPlaybackTagRefreshIndex = clamped
+            refreshMultiMonitorIfNeeded()
+            if !isPlaying, let ts = currentTimestamp {
+                audioPlayer.prewarm(clock: ts, segments: nearbyAudioSegments)
+            }
+        }
+    }
+
+    /// Tag fetches, adjacent-day loads and multi-monitor decodes are not free,
+    /// so playback runs them on a distance threshold instead of on every 30 Hz
+    /// tick. A tick that crosses one of those thresholds still refreshes, so a
+    /// long playback does not end with stale tags at the end of the day.
+    ///
+    /// - Returns: `true` when the threshold was crossed and the work ran.
+    @discardableResult
+    private func refreshPlaybackSideEffectsIfNeeded(at index: Int) -> Bool {
+        let stride = Self.playbackRefreshStride
+        guard abs(index - lastPlaybackTagRefreshIndex) >= stride else { return false }
+        lastPlaybackTagRefreshIndex = index
         fetchTagsForViewport()
         loadAdjacentDayIfNeeded()
+        return true
     }
 
     /// Artifact links arrive after the Timeline has already mounted on its
@@ -1056,7 +1468,29 @@ final class TimelineViewModel: ObservableObject {
         self.step(step)
     }
 
-    private func loadCurrentImage() {
+    /// Drag-and-hold navigation: the frame appears from the tolerant seek
+    /// immediately, and one exact decode follows once the scrub stops.
+    func beginScrub() {
+        isScrubbing = true
+    }
+
+    func endScrub() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        scrubSettleWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isScrubbing == false else { return }
+            self.scrubSettleWorkItem = nil
+            self.loadCurrentImage(scrubbing: false)
+        }
+        scrubSettleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.scrubSettleDelay, execute: work)
+    }
+
+    /// - Parameter scrubbing: `true` while the user is dragging the scrubber,
+    ///   which allows a small seek tolerance so the image appears immediately;
+    ///   the settle pass afterwards asks for the exact frame.
+    private func loadCurrentImage(scrubbing: Bool = false) {
         let externalNavigationGeneration = externalNavigationHasSelectedTarget
             ? self.externalNavigationGeneration
             : nil
@@ -1078,16 +1512,29 @@ final class TimelineViewModel: ObservableObject {
         // The previous pixels may stay cached, but they are no longer allowed
         // to render as if they belonged to this playhead position.
         currentImageFrameId = nil
+        // Playback drives this at 30 Hz. A 16 ms coalescing sleep there would
+        // make every tick cancel the previous tick's decode, so consecutive
+        // frames would never survive long enough to render.
+        let coalesceNanoseconds: UInt64 = (isPlaying || scrubbing) ? 0 : 16_000_000
+        let prefetchIndex = TimelineNavigation.displayFrameIndex(for: currentIndex, frames: frames)
+        let shouldPrefetch = !isPlaying && !scrubbing
+        let framesSnapshot = frames
         let task = Task { [weak self, images] in
             // Coalesce bursts from held arrow keys and repeated clicks. Search
             // and single-step navigation still begin within one display frame.
-            do {
-                try await Task.sleep(nanoseconds: 16_000_000)
-            } catch {
-                return
+            if coalesceNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: coalesceNanoseconds)
+                } catch {
+                    return
+                }
             }
             guard !Task.isCancelled else { return }
-            let image = await images.image(for: frame, deviceIndex: deviceIndex)
+            let image = await images.image(
+                for: frame,
+                deviceIndex: deviceIndex,
+                exact: !scrubbing
+            )
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, token == self.imageLoadToken else { return }
@@ -1105,6 +1552,18 @@ final class TimelineViewModel: ObservableObject {
                     self.finishExternalNavigation()
                 }
                 self.imageLoadTask = nil
+                // Warm the neighbours after the frame the user is waiting for
+                // has landed, never before it. Playback walks the frames in
+                // order anyway and a scrub changes target faster than a
+                // prefetch completes, so neither needs the extra decodes.
+                guard shouldPrefetch, let anchor = prefetchIndex else { return }
+                Task(priority: .background) { [images, framesSnapshot] in
+                    await images.prefetch(
+                        frames: framesSnapshot,
+                        around: anchor,
+                        deviceIndex: deviceIndex
+                    )
+                }
             }
         }
         imageLoadTask = task
@@ -1375,7 +1834,10 @@ final class TimelineViewModel: ObservableObject {
 
     func play() {
         let segments = nearbyAudioSegments
-        guard !segments.isEmpty, let start = currentTimestamp else { return }
+        guard !segments.isEmpty, let start = currentTimestamp else {
+            lastPlaybackError = nil
+            return
+        }
         isPlaying = true
         playbackStart = start
         playbackWallStart = Date()
@@ -1383,6 +1845,7 @@ final class TimelineViewModel: ObservableObject {
         // this lets AVFoundation replace a zero stream duration with the real
         // file duration before the playhead advances.
         audioPlayer.sync(clock: start, segments: segments, isPlaying: true)
+        lastPlaybackError = audioPlayer.lastPlaybackError
         playbackTimer?.invalidate()
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickPlayback() }
@@ -1431,11 +1894,19 @@ final class TimelineViewModel: ObservableObject {
         }
         // Reaching the newest eligible frame ends playback.
         if restricted <= 0 {
-            setIndex(0, pausePlayback: false)
+            setIndex(0, pausePlayback: false, playbackTick: true)
             pause()
             return
         }
-        setIndex(restricted, pausePlayback: false)
+        // Tag loading, adjacent-day rollover and multi-monitor decodes are
+        // throttled inside `setIndex` for playback ticks: running them 30 times
+        // a second was most of this timer's cost.
+        setIndex(restricted, pausePlayback: false, playbackTick: true)
+        // Mirrored every tick so a warning appears when a segment fails and
+        // clears as soon as a later one plays.
+        if lastPlaybackError != audioPlayer.lastPlaybackError {
+            lastPlaybackError = audioPlayer.lastPlaybackError
+        }
     }
 
     // MARK: Search review

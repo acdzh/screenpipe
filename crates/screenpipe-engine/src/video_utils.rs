@@ -26,6 +26,84 @@ use uuid::Uuid;
 static VIDEO_METADATA_CACHE: LazyLock<RwLock<HashMap<String, (f64, f64)>>> =
     LazyLock::new(|| RwLock::new(HashMap::with_capacity(100)));
 
+/// Identity of one immutable state of a media file.
+///
+/// Sealed chunks never change after the writer closes them, so their probe
+/// result stays valid for the life of the file. Including the length and
+/// modification time means a file that *was* rewritten (an in-progress chunk, a
+/// repaired capture) misses the cache instead of answering with stale numbers.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    path: String,
+    len: u64,
+    modified: Option<(i64, u32)>,
+}
+
+/// How many probed files to remember. A timeline scrub touches a handful of
+/// chunks; a day of search thumbnails touches a few hundred.
+const PROBE_CACHE_CAPACITY: usize = 512;
+
+/// LRU of `probe_frame_metadata` results keyed by `(path, len, mtime)`.
+///
+/// `VIDEO_METADATA_CACHE` answers "what are this path's fps and duration"; this
+/// one also remembers a probe that legitimately returned nothing, so a corrupt
+/// or partially written chunk is not re-probed with a fresh ffprobe process on
+/// every thumbnail request.
+struct ProbeCache {
+    entries: HashMap<ProbeCacheKey, Option<(f64, f64)>>,
+    order: std::collections::VecDeque<ProbeCacheKey>,
+}
+
+impl ProbeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(PROBE_CACHE_CAPACITY),
+            order: std::collections::VecDeque::with_capacity(PROBE_CACHE_CAPACITY),
+        }
+    }
+
+    fn get(&mut self, key: &ProbeCacheKey) -> Option<Option<(f64, f64)>> {
+        let value = *self.entries.get(key)?;
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.clone());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: ProbeCacheKey, value: Option<(f64, f64)>) {
+        if self.entries.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        } else {
+            self.order.retain(|existing| existing != &key);
+            self.order.push_back(key);
+        }
+        while self.order.len() > PROBE_CACHE_CAPACITY {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+    }
+}
+
+static PROBE_FRAME_METADATA_CACHE: LazyLock<tokio::sync::Mutex<ProbeCache>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(ProbeCache::new()));
+
+/// Cache key for `path`, or `None` when the file cannot be stat'ed (the caller
+/// then probes uncached and reports the failure itself).
+async fn probe_cache_key(path: &str) -> Option<ProbeCacheKey> {
+    let metadata = tokio::fs::metadata(path).await.ok()?;
+    let modified = metadata.modified().ok().and_then(|time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| (since.as_secs() as i64, since.subsec_nanos()))
+    });
+    Some(ProbeCacheKey {
+        path: path.to_string(),
+        len: metadata.len(),
+        modified,
+    })
+}
+
 /// Get ffprobe path from ffmpeg path, handling Windows .exe extension.
 /// Falls back to searching PATH via `which` if ffprobe isn't alongside ffmpeg.
 pub fn get_ffprobe_path(ffmpeg_path: &Path) -> PathBuf {
@@ -244,8 +322,10 @@ async fn probe_frame_metadata_or_unknown(
     ffmpeg_path: &Path,
     file_path: &str,
 ) -> Option<(f64, f64)> {
-    match get_video_fps_and_duration(ffmpeg_path, file_path).await {
-        Ok(metadata) => Some(metadata),
+    // Goes through the same memoized probe, so a scrub across one chunk spawns
+    // one ffprobe rather than one per requested frame.
+    match probe_frame_metadata(ffmpeg_path, file_path).await {
+        Ok(metadata) => metadata,
         Err(error) => {
             warn!(
                 "could not read video metadata for {}, falling back to decoded-ordinal selection: {}",
@@ -265,7 +345,31 @@ async fn probe_frame_metadata_or_unknown(
 /// still leaves frame extraction worth attempting; the caller should then fall
 /// back to counting decoded frames and, if extraction also fails, report the
 /// file as corrupt.
+///
+/// Results are memoized per `(path, len, mtime)`, including the `None` case:
+/// sealed chunks are immutable, so one ffprobe per file is enough, and a chunk
+/// that cannot be probed does not pay for a new process on every request.
 async fn probe_frame_metadata(ffmpeg_path: &Path, file_path: &str) -> Result<Option<(f64, f64)>> {
+    let key = probe_cache_key(file_path).await;
+    if let Some(key) = key.as_ref() {
+        if let Some(cached) = PROBE_FRAME_METADATA_CACHE.lock().await.get(key) {
+            debug!("probe frame metadata cache HIT for {}", file_path);
+            return Ok(cached);
+        }
+    }
+
+    let result = probe_frame_metadata_uncached(ffmpeg_path, file_path).await?;
+    if let Some(key) = key {
+        PROBE_FRAME_METADATA_CACHE.lock().await.insert(key, result);
+    }
+    Ok(result)
+}
+
+/// The actual ffprobe call behind `probe_frame_metadata`.
+async fn probe_frame_metadata_uncached(
+    ffmpeg_path: &Path,
+    file_path: &str,
+) -> Result<Option<(f64, f64)>> {
     match get_video_fps_and_duration(ffmpeg_path, file_path).await {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if is_missing_binary_error(&error) => Err(anyhow::anyhow!(

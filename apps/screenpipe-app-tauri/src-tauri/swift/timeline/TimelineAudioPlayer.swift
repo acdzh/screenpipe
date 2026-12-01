@@ -13,7 +13,7 @@
 // Files are read straight off disk. The webview had to round-trip them through
 // base64 over IPC; being native, this does not.
 
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 
 /// One capture file positioned on the wall clock.
@@ -89,14 +89,39 @@ struct TimelineNearbyAudioSnapshot {
 
 /// Owns the `AVAudioPlayer`s and keeps them in sync with the master clock.
 @MainActor
-final class TimelineAudioPlayer {
+final class TimelineAudioPlayer: ObservableObject {
+    /// Why the last attempt to play a segment produced no sound. `nil` while
+    /// everything works; cleared whenever a segment actually starts or the
+    /// playhead moves to a different one.
+    @Published private(set) var lastPlaybackError: String?
+
     private var players: [String: AVAudioPlayer] = [:]
     private var order: [String] = []
+    /// Keys currently being opened/prepared on a background thread so we never
+    /// block the main thread with synchronous `AVAudioPlayer(contentsOf:)` I/O.
+    private var loadingKeys: Set<String> = []
+    /// Non-transient load failures keyed by player key, cleared on `releaseAll`.
+    private var loadErrors: [String: String] = [:]
+    /// Latest playback clock + playing state so an async load finishing while
+    /// playback is active can start sound immediately without waiting a tick.
+    private var isCurrentlyPlaying: Bool = false
+    private var lastSyncClock: Date?
+    /// Generation bumped on `releaseAll` so stale background loads are ignored.
+    private var loadGeneration: UInt64 = 0
+    /// Exact device name per player key. Mute used to match a device name as a
+    /// path substring, so "Mic" also muted "Microphone (USB)".
+    private var deviceByKey: [String: String] = [:]
     private(set) var mutedDevices: Set<String> = []
     private var speed: Double = 1
 
     /// How far a running player may drift from the clock before it is reseated.
     static let resyncTolerance: TimeInterval = 0.35
+    /// The file a segment points at is gone. This happens legitimately: the
+    /// reconciliation pass merges adjacent chunks and deletes the originals, so
+    /// an old frame can still reference a path that no longer exists.
+    nonisolated static let fileMissingMessage = "Audio file unavailable for this segment"
+    /// The file exists but AVFoundation could not open it.
+    nonisolated static let decodeFailedMessage = "Could not decode this audio segment"
 
     func setSpeed(_ value: Double) {
         speed = value
@@ -112,22 +137,41 @@ final class TimelineAudioPlayer {
         }
     }
 
+    /// Asynchronously warm the audio segment(s) covering `clock` while paused
+    /// so clicking Play produces sound immediately with zero main-thread hitch.
+    func prewarm(clock: Date, segments: [AudioSegment]) {
+        for segment in segments {
+            let offset = clock.timeIntervalSince(segment.recordingStart)
+            let reported = max(segment.duration, 30)
+            if offset >= -TimelineAudio.preloadAhead && offset <= reported + 5 {
+                let key = playerKey(segment)
+                schedulePreload(segment, key: key)
+            }
+        }
+    }
+
     /// Start or reseat whichever segments belong at `clock`, preload what is
-    /// about to be needed, and stop everything else.
+    /// about to be needed asynchronously, and pause everything else.
     func sync(clock: Date, segments: [AudioSegment], isPlaying: Bool) {
+        isCurrentlyPlaying = isPlaying
+        lastSyncClock = clock
         guard isPlaying else {
             stopAll()
             return
         }
 
         var active = Set<String>()
+        let previousError = lastPlaybackError
+        lastPlaybackError = nil
         for segment in segments {
             let key = playerKey(segment)
             let offset = clock.timeIntervalSince(segment.recordingStart)
-            let player = (offset >= -TimelineAudio.preloadAhead
-                && offset <= TimelineAudio.nearbyTimeWindow)
-                ? preload(segment, key: key)
-                : players[key]
+            let inWindow = offset >= -TimelineAudio.preloadAhead
+                && offset <= TimelineAudio.nearbyTimeWindow
+            let player = players[key]
+            if player == nil && inWindow {
+                schedulePreload(segment, key: key)
+            }
             let duration = TimelineAudio.effectiveDuration(
                 reported: segment.duration,
                 decoded: player?.duration
@@ -138,7 +182,7 @@ final class TimelineAudioPlayer {
                 active.insert(key)
                 play(segment, at: offset, key: key)
             } else if TimelineAudio.shouldPreload(clock: clock, recordingStart: segment.recordingStart) {
-                preload(segment, key: key)
+                schedulePreload(segment, key: key)
             }
         }
 
@@ -146,18 +190,50 @@ final class TimelineAudioPlayer {
             player.pause()
         }
         evict(keeping: active)
-    }
-
-    func stopAll() {
-        for player in players.values where player.isPlaying {
-            player.stop()
+        // A tick that plays nothing and was silent before keeps the reason on
+        // screen instead of making the warning flash every 33 ms.
+        if active.isEmpty, lastPlaybackError == nil {
+            lastPlaybackError = previousError
         }
     }
 
+    /// Pause all active players without tearing down CoreAudio HAL state.
+    /// Calling `AVAudioPlayer.stop()` on the main thread blocks while CoreAudio
+    /// drains its audio unit; `pause()` returns immediately and keeps resume instant.
+    func stopAll() {
+        isCurrentlyPlaying = false
+        for player in players.values where player.isPlaying {
+            player.pause()
+        }
+    }
+
+    /// Dropped when the user moves to another segment, so a stale warning does
+    /// not describe the frame now on screen.
+    func clearPlaybackError() {
+        lastPlaybackError = nil
+    }
+
     func releaseAll() {
-        stopAll()
+        isCurrentlyPlaying = false
+        lastSyncClock = nil
+        loadGeneration &+= 1
+        let toRelease = Array(players.values)
         players.removeAll()
         order.removeAll()
+        loadingKeys.removeAll()
+        loadErrors.removeAll()
+        deviceByKey.removeAll()
+        lastPlaybackError = nil
+        for player in toRelease where player.isPlaying {
+            player.pause()
+        }
+        if !toRelease.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                for player in toRelease {
+                    player.stop()
+                }
+            }
+        }
     }
 
     // MARK: Internals
@@ -167,26 +243,111 @@ final class TimelineAudioPlayer {
     }
 
     private func isMuted(key: String) -> Bool {
-        mutedDevices.contains { key.contains($0) }
+        guard let device = deviceByKey[key] else { return false }
+        return isMuted(deviceName: device)
     }
 
-    @discardableResult
-    private func preload(_ segment: AudioSegment, key: String) -> AVAudioPlayer? {
-        if let existing = players[key] { return existing }
-        let url = URL(fileURLWithPath: segment.path)
-        guard FileManager.default.fileExists(atPath: segment.path),
-              let player = try? AVAudioPlayer(contentsOf: url) else { return nil }
-        player.enableRate = true
-        player.rate = Float(speed)
-        player.volume = isMuted(key: key) ? 0 : 1
-        player.prepareToPlay()
-        players[key] = player
-        order.append(key)
-        return player
+    /// Whether this exact device name is muted.
+    ///
+    /// Matching the segment's `deviceName` set replaced a `key.contains(name)`
+    /// path test, which muted every device whose name shared a prefix: muting
+    /// "Mic" also silenced "Microphone (USB)".
+    func isMuted(deviceName: String) -> Bool {
+        mutedDevices.contains(deviceName)
+    }
+
+    /// Open and prepare `AVAudioPlayer` off the main thread so pressing Play
+    /// never freezes the UI waiting on disk I/O or AudioQueue allocation.
+    private func schedulePreload(_ segment: AudioSegment, key: String) {
+        if players[key] != nil || loadingKeys.contains(key) || loadErrors[key] != nil {
+            return
+        }
+        loadingKeys.insert(key)
+        let generation = loadGeneration
+        let path = segment.path
+        let deviceName = segment.deviceName
+        let currentSpeed = speed
+        let muted = isMuted(deviceName: deviceName)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var loadedPlayer: AVAudioPlayer?
+            var errorMessage: String?
+            if !FileManager.default.fileExists(atPath: path) {
+                errorMessage = TimelineAudioPlayer.fileMissingMessage
+            } else {
+                let url = URL(fileURLWithPath: path)
+                if let player = try? AVAudioPlayer(contentsOf: url) {
+                    player.enableRate = true
+                    player.rate = Float(currentSpeed)
+                    player.volume = muted ? 0 : 1
+                    player.prepareToPlay()
+                    loadedPlayer = player
+                } else {
+                    errorMessage = TimelineAudioPlayer.decodeFailedMessage
+                }
+            }
+
+            let resolvedPlayer = loadedPlayer
+            let resolvedError = errorMessage
+            await MainActor.run { [weak self] in
+                guard let self else {
+                    if let player = resolvedPlayer {
+                        DispatchQueue.global(qos: .utility).async {
+                            player.stop()
+                        }
+                    }
+                    return
+                }
+                self.loadingKeys.remove(key)
+                guard self.loadGeneration == generation else {
+                    if let player = resolvedPlayer {
+                        DispatchQueue.global(qos: .utility).async {
+                            player.stop()
+                        }
+                    }
+                    return
+                }
+
+                if let player = resolvedPlayer {
+                    self.loadErrors.removeValue(forKey: key)
+                    self.deviceByKey[key] = deviceName
+                    player.rate = Float(self.speed)
+                    player.volume = self.isMuted(deviceName: deviceName) ? 0 : 1
+                    self.players[key] = player
+                    self.order.append(key)
+                    // If playback is still active and this segment covers the
+                    // current clock, start playing right away.
+                    if self.isCurrentlyPlaying, let clock = self.lastSyncClock {
+                        let duration = TimelineAudio.effectiveDuration(
+                            reported: segment.duration,
+                            decoded: player.duration
+                        )
+                        if TimelineAudio.isSegmentActive(
+                            clock: clock,
+                            recordingStart: segment.recordingStart,
+                            duration: duration
+                        ) {
+                            let offset = clock.timeIntervalSince(segment.recordingStart)
+                            self.play(segment, at: offset, key: key)
+                        }
+                    }
+                } else if let message = resolvedError {
+                    self.loadErrors[key] = message
+                }
+            }
+        }
     }
 
     private func play(_ segment: AudioSegment, at offset: TimeInterval, key: String) {
-        guard let player = preload(segment, key: key) else { return }
+        guard let player = players[key] else {
+            if let errorMessage = loadErrors[key] {
+                lastPlaybackError = errorMessage
+            } else {
+                schedulePreload(segment, key: key)
+            }
+            return
+        }
+        lastPlaybackError = nil
         // Clamp inside the file; the API's duration and the real file length
         // disagree often enough to matter.
         let target = min(max(0, offset), max(0, player.duration - 0.01))
@@ -205,11 +366,24 @@ final class TimelineAudioPlayer {
 
     /// Bounded cache, oldest non-playing first, matching the webview's cap.
     private func evict(keeping active: Set<String>) {
+        var evicted: [AVAudioPlayer] = []
         while order.count > TimelineAudio.maxCachedSegments {
-            guard let index = order.firstIndex(where: { !active.contains($0) }) else { return }
+            guard let index = order.firstIndex(where: { !active.contains($0) }) else { break }
             let key = order.remove(at: index)
-            players[key]?.stop()
-            players[key] = nil
+            if let player = players.removeValue(forKey: key) {
+                if player.isPlaying {
+                    player.pause()
+                }
+                evicted.append(player)
+            }
+            deviceByKey[key] = nil
+        }
+        if !evicted.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                for player in evicted {
+                    player.stop()
+                }
+            }
         }
     }
 }

@@ -15,6 +15,61 @@ import SwiftUI
 
 // MARK: - Root
 
+/// Subscribes to hover state so the root body does not have to.
+///
+/// SwiftUI re-evaluates a view when an observed object it reads publishes.
+/// Hover used to be published by the view model, so every mouse move over the
+/// scrubber rebuilt the canvas, control bar, filter rail and subtitles. Only
+/// this wrapper and the scrubber read `TimelineHoverModel` now.
+private struct TimelineHoverOverlay: View {
+    @ObservedObject var hover: TimelineHoverModel
+    @ObservedObject var model: TimelineViewModel
+    @ObservedObject var thumbnailLoader: ThumbnailLoader
+
+    private func loadThumbnail(_ index: Int) {
+        guard model.frames.indices.contains(index),
+              let frameId = model.frames[index].devices.first?.frameId,
+              !frameId.isEmpty else {
+            thumbnailLoader.cancel()
+            return
+        }
+        thumbnailLoader.load(frameId: frameId, using: model.imageLoader)
+    }
+
+    var body: some View {
+        if let hovered = hover.hoveredIndex,
+           model.selection == nil,
+           hovered != model.currentIndex,
+           model.frames.indices.contains(hovered) {
+            // Hovering a bar previews that moment; suppressed mid-drag so the
+            // preview does not fight the selection.
+            TimelineHoverPreview(
+                frame: model.frames[hovered],
+                carriedURL: nil,
+                carriedAppName: model.appGroups.first {
+                    $0.frameIndices.contains(hovered)
+                }?.appName,
+                carriedDomain: model.appGroups.first {
+                    $0.frameIndices.contains(hovered)
+                }?.topDomains.first,
+                loader: thumbnailLoader
+            )
+            .padding(
+                .leading,
+                TimelineHoverLayout.previewLeadingX(
+                    cursorX: hover.hoveredScrubberX ?? model.containerWidth / 2,
+                    containerWidth: model.containerWidth
+                )
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .padding(.bottom, 120)
+            .allowsHitTesting(false)
+            .onAppear { loadThumbnail(hovered) }
+            .onChange(of: hovered) { loadThumbnail($0) }
+        }
+    }
+}
+
 struct TimelineRootView: View {
     @ObservedObject private var uiLocalization = UILocalization.shared
     @ObservedObject var model: TimelineViewModel
@@ -27,16 +82,6 @@ struct TimelineRootView: View {
     var topSafeInset: CGFloat = 0
 
     @StateObject private var thumbnailLoader = ThumbnailLoader()
-
-    private func loadHoverThumbnail(_ index: Int) {
-        guard model.frames.indices.contains(index),
-              let frameId = model.frames[index].devices.first?.frameId,
-              !frameId.isEmpty else {
-            thumbnailLoader.cancel()
-            return
-        }
-        thumbnailLoader.load(frameId: frameId, using: model.imageLoader)
-    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -79,7 +124,7 @@ struct TimelineRootView: View {
                     TimelineSearchPill(model: model)
                         .padding(.bottom, 8)
                 }
-                TimelineScrubberView(model: model)
+                TimelineScrubberView(model: model, hover: model.hover)
             }
 
             TimelineFilterRail(model: model)
@@ -93,36 +138,11 @@ struct TimelineRootView: View {
                     .padding(.bottom, 140)
             }
 
-            // Hovering a bar previews that moment; suppressed mid-drag so the
-            // preview does not fight the selection.
-            if let hovered = model.hoveredIndex,
-               model.selection == nil,
-               hovered != model.currentIndex,
-               model.frames.indices.contains(hovered) {
-                TimelineHoverPreview(
-                    frame: model.frames[hovered],
-                    carriedURL: nil,
-                    carriedAppName: model.appGroups.first {
-                        $0.frameIndices.contains(hovered)
-                    }?.appName,
-                    carriedDomain: model.appGroups.first {
-                        $0.frameIndices.contains(hovered)
-                    }?.topDomains.first,
-                    loader: thumbnailLoader
-                )
-                .padding(
-                    .leading,
-                    TimelineHoverLayout.previewLeadingX(
-                        cursorX: model.hoveredScrubberX ?? model.containerWidth / 2,
-                        containerWidth: model.containerWidth
-                    )
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .padding(.bottom, 120)
-                .allowsHitTesting(false)
-                .onAppear { loadHoverThumbnail(hovered) }
-                .onChange(of: hovered) { loadHoverThumbnail($0) }
-            }
+            TimelineHoverOverlay(
+                hover: model.hover,
+                model: model,
+                thumbnailLoader: thumbnailLoader
+            )
 
             if let index = model.activePopoverGroupIndex,
                model.appGroups.indices.contains(index) {
@@ -184,6 +204,15 @@ struct TimelineFrameCanvas: View {
 
     @ViewBuilder
     private var frameContent: some View {
+        if model.viewMode == .multiMonitor, model.availableMonitors.count > 1 {
+            TimelineMultiMonitorGrid(model: model)
+        } else {
+            singleFrameContent
+        }
+    }
+
+    @ViewBuilder
+    private var singleFrameContent: some View {
         Group {
             if let frame = model.displayFrame, TimelineFrames.hasVisual(frame) {
                 if let image = model.currentImage,
@@ -217,6 +246,125 @@ struct TimelineFrameCanvas: View {
             }
         }
         .animation(.easeOut(duration: 0.16), value: model.currentImageFrameId)
+    }
+}
+
+/// Every display at the same instant, side by side.
+///
+/// Two screens read as a plain horizontal pair because that matches how they
+/// are arranged in the world; three or more fall back to a two-column grid so
+/// each capture stays legible instead of shrinking to a strip.
+struct TimelineMultiMonitorGrid: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
+    @ObservedObject var model: TimelineViewModel
+
+    private var entries: [(deviceId: String, frame: StreamTimeSeriesResponse, deviceIndex: Int, deltaSeconds: TimeInterval)] {
+        model.multiMonitorFrames()
+    }
+
+    var body: some View {
+        GeometryReader { viewport in
+            let items = entries
+            // The chrome floats over the canvas, so the grid starts below the
+            // control bar and right of the filter rail; otherwise the top row's
+            // labels sit underneath them.
+            let topInset: CGFloat = 56
+            let leadingInset: CGFloat = 44
+            let usableHeight = max(120, viewport.size.height - topInset)
+            if items.count <= 2 {
+                HStack(spacing: 8) {
+                    ForEach(items, id: \.deviceId) { item in
+                        tile(item)
+                    }
+                }
+                .padding(12)
+                .padding(.top, topInset)
+                .padding(.leading, leadingInset)
+                .frame(width: viewport.size.width, height: viewport.size.height)
+            } else {
+                let columns = [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8)
+                ]
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(items, id: \.deviceId) { item in
+                        tile(item)
+                            .frame(height: max(120, (usableHeight - 32) / 2))
+                    }
+                }
+                .padding(12)
+                .padding(.top, topInset)
+                .padding(.leading, leadingInset)
+                .frame(width: viewport.size.width, height: viewport.size.height, alignment: .top)
+            }
+        }
+    }
+
+    private func tile(
+        _ item: (deviceId: String, frame: StreamTimeSeriesResponse, deviceIndex: Int, deltaSeconds: TimeInterval)
+    ) -> some View {
+        Button {
+            model.focusMonitor(item.deviceId)
+        } label: {
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Color.black)
+                if let image = model.multiMonitorImages[item.deviceId] {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                label(for: item)
+            }
+            .overlay(
+                Rectangle().stroke(
+                    model.filters.deviceId == item.deviceId
+                        ? TimelineTheme.phosphor
+                        : TimelineTheme.border,
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TimelinePlainButtonStyle())
+        .timelinePointerCursor()
+        .help(uiText("Focus {value1}", ["value1": String(describing: item.deviceId)]))
+    }
+
+    /// Display name, app, and how far this frame sits from the playhead. The
+    /// delta is the reason a tile can show an older picture than its
+    /// neighbour, so it is stated rather than hidden.
+    private func label(
+        for item: (deviceId: String, frame: StreamTimeSeriesResponse, deviceIndex: Int, deltaSeconds: TimeInterval)
+    ) -> some View {
+        let device = item.frame.devices.indices.contains(item.deviceIndex)
+            ? item.frame.devices[item.deviceIndex]
+            : nil
+        let app = device?.metadata.appName.trimmingCharacters(in: .whitespaces) ?? ""
+        let delta = Int(item.deltaSeconds.rounded())
+        let deltaText = delta == 0 ? "0s" : "\(delta)s"
+        return HStack(spacing: 6) {
+            Text(item.deviceId)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            if !app.isEmpty {
+                Text(app)
+                    .font(.system(size: 10))
+                    .foregroundStyle(TimelineTheme.trace)
+                    .lineLimit(1)
+            }
+            Text(deltaText)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(delta == 0 ? TimelineTheme.phosphor : TimelineTheme.trace)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Rectangle().fill(Color.black.opacity(0.72)))
+        .foregroundStyle(TimelineTheme.foreground)
+        .padding(6)
     }
 }
 
@@ -462,14 +610,20 @@ struct TimelineControlBar: View {
     @ObservedObject var model: TimelineViewModel
     var embedded: Bool
     @State private var showCalendar = false
+    @State private var showHelp = false
 
     var body: some View {
         HStack(spacing: 8) {
             dateGroup
             dailySummaryAction
-            if model.hasAudioNearby { playbackGroup }
+            // Always present: a control group that vanishes when there is no
+            // audio nearby looks like a rendering bug, and leaves nothing to
+            // hover for an explanation.
+            playbackGroup
+            if model.availableMonitors.count > 1 { viewModeAction }
             searchAction
             if !embedded { chatAction }
+            helpAction
         }
         .padding(.horizontal, 16)
     }
@@ -521,22 +675,40 @@ struct TimelineControlBar: View {
 
     private var playbackGroup: some View {
         HStack(spacing: 2) {
+            let hasAudio = model.hasAudioNearby
             Button { model.togglePlayback() } label: {
                 Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
             }
             .buttonStyle(TimelineControlStyle())
-            .help(model.isPlaying ? uiText("Pause (Space)") : uiText("Play (Space)"))
+            .disabled(!hasAudio)
+            .help(hasAudio
+                ? (model.isPlaying ? uiText("Pause (Space)") : uiText("Play (Space)"))
+                : uiText("No recorded audio near this timestamp"))
 
             Button { model.cycleSpeed() } label: {
                 Text("\(formattedSpeed)x").font(TimelineTheme.monoFont)
             }
             .buttonStyle(TimelineControlStyle())
-            .help(uiText("Playback speed"))
+            .disabled(!hasAudio)
+            .help(hasAudio
+                ? uiText("Playback speed")
+                : uiText("No recorded audio near this timestamp"))
 
-            // Per-device mute only earns its space once more than one device is
-            // audible, which is when muting is actually a decision.
+            // A failed segment is otherwise silent: the play button does
+            // nothing and there is no clue why.
+            if let error = model.lastPlaybackError {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TimelineTheme.trace)
+                    .help(error)
+                    .accessibilityLabel(error)
+            }
+
+            // Per-device mute is a decision as soon as more than one device is
+            // audible — including before playback starts, so a muted mic can be
+            // unmuted without first pressing play.
             let devices = model.nearbyAudioDevices
-            if model.isPlaying, devices.count > 1 {
+            if hasAudio, devices.count > 1 {
                 Rectangle()
                     .fill(TimelineTheme.border)
                     .frame(width: 1, height: 20)
@@ -550,6 +722,30 @@ struct TimelineControlBar: View {
                     }
                 }
             }
+        }
+    }
+
+    /// Shown only when there is something to switch to.
+    private var viewModeAction: some View {
+        Button { model.toggleViewMode() } label: {
+            Image(systemName: model.viewMode == .multiMonitor
+                ? "square.grid.2x2"
+                : "rectangle.split.2x1")
+        }
+        .buttonStyle(TimelineControlStyle())
+        .accessibilityLabel(uiText("multi-monitor view"))
+        .help(uiText("Toggle multi-monitor view (M)"))
+    }
+
+    private var helpAction: some View {
+        Button { showHelp.toggle() } label: {
+            Image(systemName: "questionmark.circle")
+        }
+        .buttonStyle(TimelineControlStyle())
+        .accessibilityLabel(uiText("keyboard shortcuts"))
+        .help(uiText("Keyboard shortcuts and legend"))
+        .popover(isPresented: $showHelp, arrowEdge: .bottom) {
+            TimelineShortcutHelpPopover()
         }
     }
 
@@ -600,6 +796,83 @@ struct TimelineControlBar: View {
         .buttonStyle(TimelineControlStyle())
         .accessibilityLabel(uiText("chat"))
         .help(uiText("Open chat"))
+    }
+}
+
+/// The icon-only chrome is unreadable without a legend, so this lists what each
+/// control and shortcut does in one place.
+struct TimelineShortcutHelpPopover: View {
+    @ObservedObject private var uiLocalization = UILocalization.shared
+
+    private let shortcuts: [(String, String)] = [
+        ("space", "play / pause"),
+        ("← / →", "older / newer frame"),
+        ("⌥ ← / ⌥ →", "previous / next app"),
+        ("esc", "clear selection, filters, then close"),
+        ("/", "search"),
+        ("m", "single / multi-monitor view"),
+        ("1 … 4", "focus that monitor, press again for all"),
+        ("⌘C", "copy the selected screen's text"),
+        ("⌘⇧C", "copy the frame deeplink"),
+        ("⌘B", "toggle the sidebar")
+    ]
+
+    private let legend: [(String, String)] = [
+        ("display", "monitors"),
+        ("macwindow", "apps"),
+        ("globe", "domains"),
+        ("mic", "speakers"),
+        ("tag", "tags"),
+        ("captions.bubble", "subtitles"),
+        ("phone", "meetings"),
+        ("plus.magnifyingglass", "zoom")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(uiText("shortcuts"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TimelineTheme.foreground)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(shortcuts, id: \.0) { entry in
+                    row(key: entry.0, label: entry.1, isSymbol: false)
+                }
+            }
+            Divider().overlay(TimelineTheme.border)
+            Text(uiText("left rail"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TimelineTheme.foreground)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(legend, id: \.0) { entry in
+                    row(key: entry.0, label: entry.1, isSymbol: true)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340, alignment: .leading)
+        .background(Rectangle().fill(TimelineTheme.ink))
+    }
+
+    private func row(key: String, label: String, isSymbol: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Group {
+                if isSymbol {
+                    Image(systemName: key)
+                } else {
+                    Text(key)
+                }
+            }
+            .font(.system(size: 10, design: .monospaced))
+            .frame(width: 84, alignment: .leading)
+            .foregroundStyle(TimelineTheme.phosphor)
+            Text(uiText(label))
+                .font(TimelineTheme.captionFont)
+                .foregroundStyle(TimelineTheme.foreground)
+                // Wrap instead of truncating: a shortcut list whose entries end
+                // in "…" leaves the reader guessing.
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -754,6 +1027,7 @@ struct TimelineFilterRail: View {
     var body: some View {
         let values = model.viewportFacetValues
         VStack(alignment: .leading, spacing: 2) {
+            if model.filters.isActive { clearFiltersButton }
             if values.devices.count > 1 {
                 row("monitors", "display", values.devices, keyPath: \.deviceId, selected: model.filters.deviceId)
             }
@@ -773,6 +1047,27 @@ struct TimelineFilterRail: View {
             if !model.meetings.isEmpty { meetingRow }
             zoomRow
         }
+    }
+
+    /// An active filter hides most of the day, and the rail gave no clue that
+    /// clearing it was one click away.
+    private var clearFiltersButton: some View {
+        Button { model.resetFilters() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 10))
+                Text(uiText("clear filters"))
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(TimelineTheme.phosphor)
+            .padding(.horizontal, 6)
+            .frame(height: 22)
+            .background(TimelineTheme.chromeBackground)
+            .overlay(Rectangle().stroke(TimelineTheme.phosphor.opacity(0.6), lineWidth: 1))
+        }
+        .buttonStyle(TimelinePlainButtonStyle())
+        .accessibilityLabel(uiText("clear filters"))
+        .help(uiText("Clear every active filter (Esc)"))
     }
 
     private var captionsRow: some View {
@@ -819,6 +1114,20 @@ struct TimelineFilterRail: View {
                         selected != nil ? TimelineTheme.phosphor.opacity(0.5) : .clear,
                         lineWidth: 1)
                 )
+                // A dot, not a colour change alone: the badge says the facet is
+                // filtered even when the selected dot has scrolled out of view.
+                .overlay(alignment: .topTrailing) {
+                    if let selected {
+                        Circle()
+                            .fill(TimelineTheme.phosphor)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -2, y: 2)
+                            .accessibilityHidden(true)
+                            .help(selected)
+                    }
+                }
+                .help(uiText("{value1}", ["value1": facetLabel(id)])
+                    + (selected.map { " · \($0)" } ?? ""))
             if expanded == id {
                 HStack(spacing: 4) {
                     ForEach(items.prefix(24), id: \.self) { item in
@@ -838,6 +1147,28 @@ struct TimelineFilterRail: View {
         .zIndex(expanded == id ? 1 : 0)
         .onHover { hovering in
             expanded = hovering ? id : (expanded == id ? nil : expanded)
+        }
+    }
+
+    /// The rail is icon-only, so each facet needs a human name for its tooltip.
+    private func facetLabel(_ id: String) -> String {
+        switch id {
+        case "monitors":
+            return uiText("filter by monitor")
+        case "apps":
+            return uiText("filter by app")
+        case "domains":
+            return uiText("filter by domain")
+        case "speakers":
+            return uiText("filter by speaker")
+        case "tags":
+            return uiText("filter by tag")
+        case "calls":
+            return uiText("filter by meeting")
+        case "zoom":
+            return uiText("zoom")
+        default:
+            return id
         }
     }
 
@@ -865,6 +1196,16 @@ struct TimelineFilterRail: View {
                         model.filters.meetingId != nil ? TimelineTheme.phosphor.opacity(0.5) : .clear,
                         lineWidth: 1)
                 )
+                .overlay(alignment: .topTrailing) {
+                    if model.filters.meetingId != nil {
+                        Circle()
+                            .fill(TimelineTheme.phosphor)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -2, y: 2)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .help(uiText("filter by meeting"))
             if expanded == "calls" {
                 HStack(spacing: 4) {
                     ForEach(model.meetings) { meeting in
@@ -901,6 +1242,7 @@ struct TimelineFilterRail: View {
                 .foregroundStyle(TimelineTheme.foreground)
                 .frame(width: 22, height: 22)
                 .background(TimelineTheme.chromeBackground)
+                .help(uiText("zoom"))
             if expanded == "zoom" {
                 HStack(spacing: 6) {
                     Button { model.zoom.zoomOut() } label: { Image(systemName: "minus.magnifyingglass") }

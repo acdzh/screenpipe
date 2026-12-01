@@ -243,6 +243,32 @@ fn native_timeline_action_callback_inner(action_ptr: *const std::os::raw::c_char
         TimelineAction::CopyText => {
             let _ = app.emit("timeline-copy-text", ());
         }
+        TimelineAction::CopyTranscript { text } => {
+            // The Swift panel already wrote the pasteboard. Repeating the write
+            // here keeps the action usable from a non-Swift caller, and makes
+            // the toast path independent of which side won the race.
+            if !text.is_empty() {
+                std::thread::spawn(move || {
+                    match arboard::Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.set_text(text))
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::warn!("failed to copy timeline transcript: {}", error)
+                        }
+                    }
+                });
+            }
+            emit_timeline_event(&app, target.as_deref(), "timeline-copy-transcript", ());
+        }
+        TimelineAction::SummarizeTranscript { text } => {
+            emit_timeline_event(
+                &app,
+                target.as_deref(),
+                "timeline-summarize-transcript",
+                text,
+            );
+        }
         TimelineAction::AskAiSelection { selection } => {
             emit_timeline_event(
                 &app,

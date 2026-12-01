@@ -65,12 +65,20 @@ interface UseAudioPlaybackReturn {
 
 /**
  * Parse the recording start time from an audio file path.
- * Pattern: `<device>_YYYY-MM-DD_HH-MM-SS.mp4`
+ * Pattern: `<device>_YYYY-MM-DD_HH-MM-SS[-n].mp4`
  * e.g. "Display 1 (output)_2026-02-20_19-17-33.mp4" → Date for 2026-02-20T19:17:33Z
+ *
+ * Two chunks of the same device can start in the same second; the recorder
+ * disambiguates them by appending `-<n>` (`..._19-17-33-1.mp4`). Those are
+ * ordinary recordings, so the suffix is skipped rather than failing the parse
+ * and falling back to a timestamp seconds off.
  */
 function parseRecordingStartFromPath(filePath: string): number | null {
-  // Match _YYYY-MM-DD_HH-MM-SS before .mp4
-  const match = filePath.match(/_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.\w+$/);
+  // Match _YYYY-MM-DD_HH-MM-SS before an optional -<digits> suffix and the
+  // extension.
+  const match = filePath.match(
+    /_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})(?:-\d+)?\.\w+$/,
+  );
   if (!match) return null;
   const [, date, hh, mm, ss] = match;
   const iso = `${date}T${hh}:${mm}:${ss}Z`;

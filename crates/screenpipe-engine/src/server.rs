@@ -902,10 +902,17 @@ impl SCServer {
             pipe_manager: self.pipe_manager.clone(),
             vision_metrics: self.vision_metrics.clone(),
             audio_metrics: self.audio_metrics.clone(),
-            // Allow up to 3 concurrent ffmpeg extractions. Beyond this, requests
-            // queue rather than thrashing CPU with 15+ parallel ffmpeg processes
-            // (typical when search results load all thumbnails at once).
-            frame_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),
+            // Half the machine's parallel cores, clamped to 3..=6: enough to
+            // keep a page of search thumbnails moving, few enough that a burst
+            // of frame requests cannot starve capture. Past ~6 concurrent
+            // ffmpeg processes the extra permits stop reducing latency because
+            // the decoders contend for the same cores, which is why the fixed
+            // value was 3 on every machine, including 16-core ones.
+            frame_extraction_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(3, 6))
+                    .unwrap_or(4),
+            )),
             // Limit pipe queries to 3 concurrent — protects recording from pipe overload.
             // Pipes get 503 when all permits are taken; recording writes are unaffected.
             pipe_query_semaphore: Arc::new(tokio::sync::Semaphore::new(3)),

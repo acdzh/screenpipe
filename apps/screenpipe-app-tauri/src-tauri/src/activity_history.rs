@@ -647,6 +647,7 @@ pub(crate) fn provider_config(
             // times out. Unattended answers those requests the way a scheduled
             // task does.
             unattended: is_acp,
+            custom_headers: preset.custom_headers.clone(),
         },
         token,
     ))
@@ -765,7 +766,7 @@ Coverage requirements: return at least {minimum_entries} source-backed activitie
 Return one JSON object and no Markdown:
 {{"entries":[{{"id":"stable-short-slug","kind":"work","meeting_id":null,"start_at":"ISO timestamp","end_at":"ISO timestamp","title":"3-8 words, past tense","summary":"one specific plain-language sentence","evidence":[{{"kind":"screen","at":"exact source timestamp","frame_id":123,"meeting_id":null,"app_name":"exact app name","label":"short paraphrase of what this proves"}}]}}]}}
 
-Rules: return every start_at, end_at, and evidence.at in UTC ending in Z; when a source timestamp has an offset, convert the instant to UTC and never replace its offset without adjusting its clock value; preserve meaningful short work and resumed work as separate intervals; gaps over 15 minutes end an interval; do not span unrelated work; include every recorded meeting of at least two minutes exactly once as kind=meeting with its real meeting_id and a first kind=meeting evidence item; use 1-3 direct evidence items per entry; omit anything you cannot cite directly; do not expose quotes, raw captures, or API mechanics."#,
+Rules: write every title, summary, and evidence label in concise, natural Simplified Chinese (keep app_name, URLs, file paths, and code identifiers verbatim); return every start_at, end_at, and evidence.at in UTC ending in Z; when a source timestamp has an offset, convert the instant to UTC and never replace its offset without adjusting its clock value; preserve meaningful short work and resumed work as separate intervals; gaps over 15 minutes end an interval; do not span unrelated work; include every recorded meeting of at least two minutes exactly once as kind=meeting with its real meeting_id and a first kind=meeting evidence item; use 1-3 direct evidence items per entry; omit anything you cannot cite directly; do not expose quotes, raw captures, or API mechanics."#,
         start = start.to_rfc3339(),
         end = end.to_rfc3339(),
         minimum_entries = minimum_entries,

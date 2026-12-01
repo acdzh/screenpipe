@@ -199,6 +199,20 @@ struct TimelineKeyHandler {
             model.resetFilters()
             model.emitAction("open_search")
             return true
+        case "m" where !command && !control && !option:
+            // Nothing to switch to with one display, so the key is left to the
+            // rest of the app rather than silently swallowed.
+            guard model.availableMonitors.count > 1 else { return false }
+            model.toggleViewMode()
+            return true
+        case "1" where !command && !control && !option:
+            return model.toggleMonitor(at: 0)
+        case "2" where !command && !control && !option:
+            return model.toggleMonitor(at: 1)
+        case "3" where !command && !control && !option:
+            return model.toggleMonitor(at: 2)
+        case "4" where !command && !control && !option:
+            return model.toggleMonitor(at: 3)
         case "g" where command && shift:
             model.stepSearchResult(1)
             return true
@@ -206,12 +220,15 @@ struct TimelineKeyHandler {
             model.stepSearchResult(-1)
             return true
         case "c" where command && shift:
-            if let id = model.displayFrame?.devices.first?.frameId {
+            if let id = model.displayDeviceFrameId ?? model.displayFrame?.devices.first?.frameId {
                 model.emitAction("copy_frame:\(id)")
             }
             return true
         case "c" where command:
-            if let text = model.displayFrame?.devices.first?.metadata.text, !text.isEmpty {
+            // Copy what the user is looking at: the focused display's text, not
+            // whichever device happens to be first in the row.
+            if let text = model.displayDeviceText ?? model.displayFrame?.devices.first?.metadata.text,
+               !text.isEmpty {
                 model.emitAction("copy_text")
             }
             return true
@@ -303,7 +320,11 @@ final class TimelineScrollHandler {
         model.pause()
         model.clearSelection()
         // AppKit already reports natural-direction deltas, so no sign flip.
+        // A wheel gesture is a scrub: the tolerant seek keeps up with the event
+        // stream, and `endScrub` schedules one exact decode once it settles.
+        model.beginScrub()
         model.scrub(delta: delta)
+        model.endScrub()
     }
 
     func handleMagnify(_ event: TimelineScrollEvent) {
