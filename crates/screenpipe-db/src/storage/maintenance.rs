@@ -80,7 +80,7 @@ async fn rebuild_fts(db: &DatabaseManager) -> Result<(), sqlx::Error> {
         let mut tx = db.begin_immediate_with_retry().await?;
         for payload in payloads.values() {
             if let Some(text) = payload.full_text.as_deref().filter(|s| !s.is_empty()) {
-                sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,?,COALESCE(app_name,''),COALESCE(window_name,''),COALESCE(browser_url,'') FROM frames WHERE id=?")
+                sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,screenpipe_fts_normalize(?),screenpipe_fts_normalize(COALESCE(app_name,'')),screenpipe_fts_normalize(COALESCE(window_name,'')),screenpipe_fts_normalize(COALESCE(browser_url,'')) FROM frames WHERE id=?")
                     .bind(text).bind(payload.id).execute(&mut **tx.conn()).await?;
             }
         }

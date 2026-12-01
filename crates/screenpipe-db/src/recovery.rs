@@ -246,32 +246,27 @@ pub async fn rebuild_recovered_fts5_indexes(path: impl AsRef<Path>) -> Result<Ve
             continue;
         }
         let quoted = quote_identifier(&name);
+        // FTS5's own `'rebuild'` command copies the raw column values, which no
+        // longer match the CJK bigram postings every later delete has to remove.
+        // Refill from the same normalized expressions the triggers use instead.
+        let spec = crate::cjk_fts::readable_spec(&mut connection, &name)
+            .await
+            .context("resolving the FTS5 content source")?;
         let mut transaction = connection
             .begin()
             .await
             .with_context(|| format!("starting FTS5 rebuild transaction for {name}"))?;
-
-        if name == "frames_fts" {
-            // frames_fts is intentionally a partial external-content index:
-            // metadata-only frames without OCR text are not searchable. The
-            // built-in FTS5 `rebuild` command would index those rows, so retain
-            // the migration/trigger predicate explicitly.
-            sqlx::query("INSERT INTO frames_fts(frames_fts) VALUES('delete-all')")
+        if let Some(spec) = spec {
+            let clear = format!("INSERT INTO {quoted}({quoted}) VALUES('delete-all')");
+            sqlx::query(sqlx::AssertSqlSafe(clear.as_str()))
                 .execute(&mut *transaction)
                 .await
-                .context("discarding recovered frames_fts shadow data")?;
-            sqlx::query(
-                "INSERT INTO frames_fts(\
-                    rowid, full_text, app_name, window_name, browser_url\
-                 ) \
-                 SELECT id, full_text, COALESCE(app_name, ''), \
-                        COALESCE(window_name, ''), COALESCE(browser_url, '') \
-                 FROM frames \
-                 WHERE full_text IS NOT NULL AND full_text != ''",
-            )
-            .execute(&mut *transaction)
-            .await
-            .context("rebuilding frames_fts from authoritative frames")?;
+                .with_context(|| format!("discarding recovered {name} shadow data"))?;
+            let rebuild = spec.rebuild_statement();
+            sqlx::query(sqlx::AssertSqlSafe(rebuild.as_str()))
+                .execute(&mut *transaction)
+                .await
+                .with_context(|| format!("rebuilding {name} from its authoritative table"))?;
         } else {
             let statement = format!("INSERT INTO {quoted}({quoted}) VALUES('rebuild')");
             // `name` came from sqlite_schema and is quoted by quote_identifier.

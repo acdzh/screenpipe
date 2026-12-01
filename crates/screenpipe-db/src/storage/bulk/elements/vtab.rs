@@ -394,7 +394,9 @@ impl Elements {
         }
         if let Some(old) = &old {
             if matches!(&old.values[3], Value::Text(text) if !text.is_empty()) {
-                db.cached_execute("INSERT INTO elements_fts(elements_fts,rowid,text,role,frame_id) VALUES('delete',?,?,?,?)", params![id,sql_value(&old.values[3]),sql_value(&old.values[2]),sql_value(&old.values[0])])?;
+                // The 'delete' command must be handed exactly the tokens the
+                // insert wrote, so both sides go through the same rewrite.
+                db.cached_execute("INSERT INTO elements_fts(elements_fts,rowid,text,role,frame_id) VALUES('delete',?,screenpipe_fts_normalize(?),screenpipe_fts_normalize(?),?)", params![id,sql_value(&old.values[3]),sql_value(&old.values[2]),sql_value(&old.values[0])])?;
             }
         }
         let new_bytes = row.as_ref().map_or(0, Record::bytes) as i64;
@@ -417,7 +419,7 @@ impl Elements {
         if let Some(row) = row {
             if matches!(&row.values[3],Value::Text(t) if !t.is_empty()) {
                 db.cached_execute(
-                    "INSERT INTO elements_fts(rowid,text,role,frame_id) VALUES(?,?,?,?)",
+                    "INSERT INTO elements_fts(rowid,text,role,frame_id) VALUES(?,screenpipe_fts_normalize(?),screenpipe_fts_normalize(?),?)",
                     params![
                         id,
                         sql_value(&row.values[3]),

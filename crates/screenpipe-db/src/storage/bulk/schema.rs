@@ -72,7 +72,7 @@ async fn bootstrap_table(
         }).collect::<Vec<_>>().join(",");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE VIEW {} AS SELECT {columns} FROM {} e LEFT JOIN _bulk_files p ON p.id=e._archive_file",table.view(),table.name))).execute(&mut *conn).await?;
     if !table.fts.is_empty() {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE VIRTUAL TABLE {t}_fts USING fts5({schema},content='',contentless_delete=1,tokenize='unicode61'); {backfill}",t=table.name,schema=table.fts.join(","),backfill=if in_place {String::new()} else {format!("INSERT INTO {t}_fts(rowid,{columns}) SELECT id,{columns} FROM {t} WHERE {condition};",t=table.name,columns=table.fts_columns(),condition=table.fts_condition)}))).execute(&mut *conn).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE VIRTUAL TABLE {t}_fts USING fts5({schema},content='',contentless_delete=1,tokenize='unicode61'); {backfill}",t=table.name,schema=table.fts.join(","),backfill=if in_place {String::new()} else {format!("INSERT INTO {t}_fts(rowid,{columns}) SELECT id,{columns} FROM {t} WHERE {condition};",t=table.name,columns=table.fts_index_columns(),condition=table.fts_condition)}))).execute(&mut *conn).await?;
     }
     sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE storage_metadata SET staging_bytes=staging_bytes+COALESCE((SELECT SUM({}) FROM {}),0)",table.local_bytes(""),table.name))).execute(&mut *conn).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(triggers(table, &original_columns)))
@@ -120,7 +120,9 @@ fn reindex(table: &Table) -> String {
     if table.fts.is_empty() {
         return String::new();
     }
-    format!("DELETE FROM {t}_fts WHERE rowid=NEW.id; INSERT INTO {t}_fts(rowid,{columns}) SELECT id,{columns} FROM {view} WHERE id=NEW.id AND ({condition});",t=table.name,columns=table.fts_columns(),view=table.view(),condition=table.fts_condition)
+    // The FTS tables are contentless and delete by rowid, so only the insert
+    // side needs the CJK bigram rewrite to match the query builders.
+    format!("DELETE FROM {t}_fts WHERE rowid=NEW.id; INSERT INTO {t}_fts(rowid,{columns}) SELECT id,{index_columns} FROM {view} WHERE id=NEW.id AND ({condition});",t=table.name,columns=table.fts_columns(),index_columns=table.fts_index_columns(),view=table.view(),condition=table.fts_condition)
 }
 
 fn triggers(table: &Table, original_columns: &[String]) -> String {

@@ -52,7 +52,7 @@ pub(crate) async fn mutate(
     if new_frame.is_none() {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO elements_fts(elements_fts,rowid,text,role,frame_id)
-         SELECT 'delete',id,text,role,frame_id FROM _bulk_element_rows
+         SELECT 'delete',id,screenpipe_fts_normalize(text),screenpipe_fts_normalize(role),frame_id FROM _bulk_element_rows
          WHERE {selected} AND _archive_deleted=0 AND text IS NOT NULL AND text!=''"
         )))
         .bind(&ids)

@@ -530,11 +530,16 @@ pub(crate) async fn export(
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                 .execute(&mut *output)
                 .await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO {name}({name}) VALUES('rebuild')"
-            )))
-            .execute(&mut *output)
-            .await?;
+            // FTS5's own rebuild copies raw values, which would not match the CJK
+            // bigram postings a later delete has to remove.
+            let spec = crate::cjk_fts::readable_spec(output, name).await?;
+            let statement = match spec {
+                Some(spec) => spec.rebuild_statement(),
+                None => format!("INSERT INTO {name}({name}) VALUES('rebuild')"),
+            };
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *output)
+                .await?;
         }
     }
     for (kind, _, sql) in &legacy {

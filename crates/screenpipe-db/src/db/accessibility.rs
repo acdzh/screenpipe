@@ -670,7 +670,7 @@ impl DatabaseManager {
         );
 
         let rows: Vec<UiEventRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(query)
+            .bind(crate::text_normalizer::sanitize_fts5_query(query))
             .bind(limit)
             .fetch_all(&mut *self.acquire_read().await?)
             .await?;

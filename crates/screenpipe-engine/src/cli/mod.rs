@@ -2104,6 +2104,9 @@ pub enum DbCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Rebuild the CJK bigram search indexes of the live database. Runs at
+    /// low priority in 128-row batches so recording keeps writing.
+    RebuildFts,
     /// Force-clear the .db_recovery.lock file (escape hatch if a previous
     /// `screenpipe db ...` run was killed without releasing the lock).
     Unlock {

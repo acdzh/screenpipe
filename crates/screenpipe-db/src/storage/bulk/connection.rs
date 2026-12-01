@@ -167,9 +167,10 @@ pub(crate) fn register_hash_extension() -> Result<(), sqlx::Error> {
 }
 
 unsafe fn register_hash_raw(db: *mut ffi::sqlite3) -> c_int {
-    // SAFETY: the callback borrows only SQLite's argument and copies its result.
+    // SAFETY: the callbacks borrow only SQLite's arguments and copy their
+    // results.
     unsafe {
-        ffi::sqlite3_create_function_v2(
+        let hashed = ffi::sqlite3_create_function_v2(
             db,
             c"screenpipe_payload_sha256".as_ptr(),
             1,
@@ -179,8 +180,56 @@ unsafe fn register_hash_raw(db: *mut ffi::sqlite3) -> c_int {
             None,
             None,
             None,
+        );
+        if hashed != ffi::SQLITE_OK {
+            return hashed;
+        }
+        // Every FTS5 index that stores CJK text is written through this
+        // function, so triggers and application writes produce byte-identical
+        // tokens for INSERT and DELETE on contentless tables.
+        ffi::sqlite3_create_function_v2(
+            db,
+            c"screenpipe_fts_normalize".as_ptr(),
+            1,
+            ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC | ffi::SQLITE_INNOCUOUS,
+            std::ptr::null_mut(),
+            Some(fts_normalize),
+            None,
+            None,
+            None,
         )
     }
+}
+
+/// `screenpipe_fts_normalize(text)` — CJK bigram rewrite of indexed text.
+///
+/// `NULL` in, `NULL` out; every other value is normalized through the same
+/// deterministic function the query builders use, so an FTS5 delete can
+/// reproduce exactly the tokens its insert wrote.
+unsafe extern "C" fn fts_normalize(
+    output: *mut ffi::sqlite3_context,
+    _: c_int,
+    args: *mut *mut ffi::sqlite3_value,
+) {
+    let value = ffi::sqlite3_value_text(*args);
+    if value.is_null() {
+        ffi::sqlite3_result_null(output);
+        return;
+    }
+    // SAFETY: SQLite returns a NUL-terminated string valid for the duration of
+    // this call.
+    let Ok(text) = CStr::from_ptr(value.cast()).to_str() else {
+        ffi::sqlite3_result_error(output, c"invalid UTF-8 search text".as_ptr(), -1);
+        return;
+    };
+    let normalized = crate::text_normalizer::normalize_for_fts_index(text);
+    ffi::sqlite3_result_text64(
+        output,
+        normalized.as_ptr().cast(),
+        normalized.len() as u64,
+        ffi::SQLITE_TRANSIENT(),
+        ffi::SQLITE_UTF8 as u8,
+    );
 }
 
 unsafe extern "C" fn hash(

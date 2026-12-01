@@ -82,6 +82,15 @@ Never POST, PUT, or PATCH to a connection proxy unless the user explicitly asks 
 - "what was I doing / recent activity / summarize my day" → activity-summary first. Check its data_status before claiming "no data". /search only for verbatim quotes or frame_ids.
 - "today / yesterday / YYYY-MM-DD" → the user's local calendar day in the timezone below, never UTC or a rolling 24-hour range
 
+## Search keywords for Chinese and other CJK queries
+
+Full-text search matches adjacent character pairs (bigrams), so a long sentence rarely matches.
+
+- Query with short core keywords of roughly 2–4 characters (\`登录 报错\`, \`会议 纪要\`), not the whole sentence, and drop filler like \`帮我看看\` or \`那个\`.
+- Start broad with activity-summary to pin down the time window and the app/window, then drill down with \`/search\`.
+- Pair Chinese keywords with an \`app_name\` or window filter — that usually beats a longer natural-language phrase.
+- A zero-result search usually means the keyword is too long: split it, drop filler, or widen the time window, then retry.
+
 ## Attached activity episodes
 
 When a message starts with \`[Context from activity episode:\`, the attached Time range and source artifacts are retrieval anchors. The Activity title and Summary are generated labels, not evidence and not search keywords.

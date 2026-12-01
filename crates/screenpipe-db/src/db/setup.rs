@@ -547,6 +547,30 @@ impl DatabaseManager {
             if db_manager.storage.is_none() || bootstrap_storage {
                 Self::run_migrations(&db_manager.write_pool).await?;
             }
+            // Resident FTS triggers index through the CJK bigram rewrite in every
+            // storage mode: memories stay resident even when bulk tables move to
+            // Parquet, and legacy generations carry the old definitions.
+            let resident_fts_triggers_changed = {
+                let mut conn = db_manager.write_pool.acquire().await?;
+                let has_bulk = db_manager
+                    .storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.has_bulk());
+                crate::cjk_fts::ensure_triggers(&mut conn, db_manager.storage.is_some(), has_bulk)
+                    .await?
+            };
+            if resident_fts_triggers_changed {
+                // Connections opened before the rewrite need a schema read before
+                // their first DML preparation.
+                let mut writers = Vec::new();
+                for _ in 0..db_manager.write_pool.size() {
+                    let mut conn = db_manager.write_pool.acquire().await?;
+                    sqlx::query("SELECT name FROM main.sqlite_schema LIMIT 1")
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                    writers.push(conn);
+                }
+            }
             if let Some(storage) = &db_manager.storage {
                 let mut conn = db_manager.write_pool.acquire().await?;
                 if bootstrap_storage {
@@ -627,6 +651,10 @@ impl DatabaseManager {
                 let upgraded =
                     crate::storage::schema::upgrade_recording(&mut conn, storage.has_bulk())
                         .await?;
+                // The CJK bigram rewrite is its own schema generation: the
+                // earlier checksums are recorded identities and must stay valid.
+                let cjk_upgraded =
+                    crate::storage::schema::upgrade_cjk_fts(&mut conn, storage.has_bulk()).await?;
                 // Keep this independent of versioned recording migrations:
                 // installed hybrid databases may already have migration v6.
                 let cleanup_indexes_changed =
@@ -642,6 +670,7 @@ impl DatabaseManager {
                 storage.verify_catalog(&db_manager.pool).await?;
                 drop(conn);
                 if upgraded
+                    || cjk_upgraded
                     || cleanup_indexes_changed
                     || read_hooks_changed
                     || resident_hooks_changed
@@ -699,6 +728,13 @@ impl DatabaseManager {
                     );
                 }
             }
+        }
+
+        // History indexed before the CJK bigram rewrite still holds whole-sentence
+        // tokens. Convert it once, in batches that yield to capture writes. Only
+        // file-backed databases own history worth rebuilding.
+        if background && !is_in_memory {
+            db_manager.spawn_cjk_fts_rebuild(db_manager.close_token.clone());
         }
 
         Ok(db_manager)

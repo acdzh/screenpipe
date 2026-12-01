@@ -495,7 +495,7 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
 pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
     let data_dir = screenpipe_core::paths::default_screenpipe_data_dir();
     if data_dir.join("storage.json").exists() {
-        if matches!(command, DbCommand::Check) {
+        if matches!(command, DbCommand::Check | DbCommand::RebuildFts) {
             let db = screenpipe_db::DatabaseManager::new(
                 data_dir
                     .join("db.sqlite")
@@ -504,7 +504,10 @@ pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
                 Default::default(),
             )
             .await?;
-            let result = db.verify_storage().await;
+            let result = match command {
+                DbCommand::Check => db.verify_storage().await.map_err(anyhow::Error::from),
+                _ => rebuild_cjk_fts(&db).await,
+            };
             db.close().await;
             result?;
             return Ok(());
@@ -516,7 +519,44 @@ pub async fn handle_db_command(command: &DbCommand) -> Result<()> {
         DbCommand::Recover { force, resume } => recover(&data_dir, *force, *resume).await,
         DbCommand::Cleanup { apply, force } => cleanup(&data_dir, *apply, *force).await,
         DbCommand::Unlock { force } => unlock(&data_dir, *force),
+        DbCommand::RebuildFts => rebuild_cjk_fts_live(&data_dir).await,
     }
+}
+
+// ── rebuild-fts ────────────────────────────────────────────────────────
+
+/// Rebuild the CJK bigram search indexes of a live database.
+///
+/// The rebuild itself runs in bounded batches and yields between them, so the
+/// recorder keeps writing while this runs.
+async fn rebuild_cjk_fts_live(data_dir: &Path) -> Result<()> {
+    let path = data_dir.join("db.sqlite");
+    if !path.exists() {
+        bail!("no database at {}", path.display());
+    }
+    if screenpipe_db::sqlite_quarantine_exists(&path) {
+        bail!(
+            "database is durably quarantined; refusing to open it. quit screenpipe and run `screenpipe db recover`"
+        );
+    }
+    let db = screenpipe_db::DatabaseManager::new(
+        path.to_str().context("invalid database path")?,
+        Default::default(),
+    )
+    .await?;
+    let result = rebuild_cjk_fts(&db).await;
+    db.close().await;
+    result
+}
+
+/// Convert the history and print per-table counts. Shared by both storage modes.
+async fn rebuild_cjk_fts(db: &screenpipe_db::DatabaseManager) -> Result<()> {
+    let stats = db.force_cjk_fts_rebuild().await?;
+    for (table, rows) in &stats.tables {
+        println!("{table}: {rows} rows");
+    }
+    println!("rebuild complete: {} rows converted", stats.rows());
+    Ok(())
 }
 
 // ── check ──────────────────────────────────────────────────────────────

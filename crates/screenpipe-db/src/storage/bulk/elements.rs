@@ -109,7 +109,7 @@ pub(crate) async fn import_batch(
         ("indexing_element_lookups", format!("INSERT OR REPLACE INTO _bulk_element_lookup SELECT e.id,e.frame_id,e.sort_order,k.id,e.on_screen FROM _bulk_element_rows e JOIN _bulk_element_kinds k ON k.source=e.source AND k.role=e.role WHERE e.{range} AND e._archive_deleted=0")),
         ("indexing_element_groups", format!("INSERT INTO _bulk_element_groups SELECT e.frame_id,k.id,COALESCE(e.on_screen,0),e.on_screen IS NULL,count(*) FROM _bulk_element_rows e JOIN _bulk_element_kinds k ON k.source=e.source AND k.role=e.role WHERE e.{range} GROUP BY e.frame_id,k.id,COALESCE(e.on_screen,0),e.on_screen IS NULL ON CONFLICT(frame_id,kind_id,visibility,is_null) DO UPDATE SET rows=rows+excluded.rows")),
         ("indexing_element_parents", format!("INSERT INTO _bulk_element_parent_refs SELECT parent_id,count(*) FROM _bulk_element_rows WHERE {range} AND parent_id IS NOT NULL GROUP BY parent_id ON CONFLICT(parent_id) DO UPDATE SET rows=rows+excluded.rows")),
-        ("indexing_element_search", format!("INSERT INTO elements_fts(rowid,text,role,frame_id) SELECT id,text,role,frame_id FROM _bulk_element_rows WHERE {range} AND text IS NOT NULL AND text!=''")),
+        ("indexing_element_search", format!("INSERT INTO elements_fts(rowid,text,role,frame_id) SELECT id,screenpipe_fts_normalize(text),screenpipe_fts_normalize(role),frame_id FROM _bulk_element_rows WHERE {range} AND text IS NOT NULL AND text!=''")),
         ("accounting_element_staging", format!("UPDATE storage_metadata SET staging_bytes=staging_bytes+COALESCE((SELECT SUM({}) FROM _bulk_element_rows WHERE {range}),0),revision=revision+1", TABLE.all_bytes(""))),
     ] {
         crate::storage::diagnostics::stage(stage);
@@ -209,7 +209,7 @@ pub(super) async fn bootstrap_mode(
          CREATE VIEW _bulk_logical_elements AS SELECT * FROM elements;
          CREATE VIEW _bulk_element_search_content AS SELECT id,text,role,frame_id FROM elements WHERE text IS NOT NULL AND text!='';
          CREATE VIRTUAL TABLE elements_fts USING fts5(text,role,frame_id UNINDEXED,content='_bulk_element_search_content',content_rowid='id',columnsize=0,tokenize='unicode61');
-         INSERT INTO elements_fts(rowid,text,role,frame_id) SELECT id,text,role,frame_id FROM _bulk_element_rows WHERE text IS NOT NULL AND text!='';
+         INSERT INTO elements_fts(rowid,text,role,frame_id) SELECT id,screenpipe_fts_normalize(text),screenpipe_fts_normalize(role),frame_id FROM _bulk_element_rows WHERE text IS NOT NULL AND text!='';
          UPDATE storage_metadata SET staging_bytes=staging_bytes+COALESCE((SELECT SUM({bytes}) FROM _bulk_element_rows),0);",
         bytes=TABLE.all_bytes(""))).await?;
     crate::storage::schema::construction_sql(conn, &tombstone_index_sql()).await?;

@@ -8,6 +8,7 @@
 mod backup;
 mod bindings;
 pub(crate) mod bulk;
+mod cjk_rebuild;
 mod codec;
 mod command;
 pub mod diagnostics;
@@ -29,6 +30,7 @@ pub(crate) mod sql;
 mod validation;
 
 pub use backup::restore;
+pub use cjk_rebuild::{FtsRebuildStats, CJK_FTS_VERSION};
 pub use command::run_command;
 pub use inventory::{artifact_bytes, inventory};
 pub use lifecycle::{

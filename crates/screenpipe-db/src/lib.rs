@@ -28,6 +28,7 @@
 //! Recovery procedure and incident history: `docs/SQLITE_RECOVERY.md`.
 
 mod cancellable_query;
+mod cjk_fts;
 mod db;
 #[cfg(test)]
 mod failpoint_vfs;

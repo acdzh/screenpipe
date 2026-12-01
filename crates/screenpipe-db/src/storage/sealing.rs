@@ -207,7 +207,7 @@ impl DatabaseManager {
             .bind(payload.id)
             .execute(&mut **tx.conn())
             .await?;
-        sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,full_text,COALESCE(app_name,''),COALESCE(window_name,''),COALESCE(browser_url,'') FROM frames WHERE id=? AND full_text IS NOT NULL AND full_text != ''")
+        sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,screenpipe_fts_normalize(full_text),screenpipe_fts_normalize(COALESCE(app_name,'')),screenpipe_fts_normalize(COALESCE(window_name,'')),screenpipe_fts_normalize(COALESCE(browser_url,'')) FROM frames WHERE id=? AND full_text IS NOT NULL AND full_text != ''")
             .bind(payload.id).execute(&mut **tx.conn()).await?;
         sqlx::query("UPDATE payload_files SET state='dirty' WHERE id=?")
             .bind(old_file)

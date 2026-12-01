@@ -301,7 +301,10 @@ impl DatabaseManager {
                 .bind(output_id)
                 .execute(&mut **tx.conn())
                 .await?;
-            sqlx::query("INSERT INTO output_search_fts(rowid, title, body) VALUES (?1, ?2, ?3)")
+            // output_search_fts stores its own content, so the normalized text
+            // becomes the row's truth: deletes then remove exactly the postings
+            // the insert wrote.
+            sqlx::query("INSERT INTO output_search_fts(rowid, title, body) VALUES (?1, screenpipe_fts_normalize(?2), screenpipe_fts_normalize(?3))")
                 .bind(output_id)
                 .bind(title)
                 .bind(body)

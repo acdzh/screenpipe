@@ -135,6 +135,26 @@ impl Table {
             .collect::<Vec<_>>()
             .join(",")
     }
+    /// Indexed column expressions with the CJK bigram rewrite applied, so stored
+    /// tokens match the phrases the query builders emit.
+    ///
+    /// Row references (`speaker_id`, `frame_id`) stay verbatim: they are stored
+    /// for joins, never tokenized, and rewriting them would change the values
+    /// queries compare against.
+    pub(super) fn fts_index_columns(&self) -> String {
+        self.fts
+            .iter()
+            .map(|column| {
+                let name = column.split_whitespace().next().unwrap();
+                if matches!(name, "speaker_id" | "frame_id") {
+                    name.to_owned()
+                } else {
+                    format!("screenpipe_fts_normalize({name})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
     fn local_bytes(&self, prefix: &str) -> String {
         self.columns
             .iter()

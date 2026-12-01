@@ -146,7 +146,7 @@ pub(super) async fn stage_frames(
     sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO frame_payloads(frame_id,generation,state,bytes,policy,completed_surfaces) SELECT NEW.id,1,'staged',({BYTES}),?,{EMPTY_SURFACES} FROM frames NEW WHERE NEW.id BETWEEN ? AND ?")))
         .bind(sqlx::query_scalar::<_, String>("SELECT policy FROM storage_metadata").fetch_one(&mut *conn).await?)
         .bind(first).bind(last).execute(&mut *conn).await?;
-    sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,full_text,COALESCE(app_name,''),COALESCE(window_name,''),COALESCE(browser_url,'') FROM frames WHERE id BETWEEN ? AND ? AND full_text IS NOT NULL AND full_text!=''")
+    sqlx::query("INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url) SELECT id,screenpipe_fts_normalize(full_text),screenpipe_fts_normalize(COALESCE(app_name,'')),screenpipe_fts_normalize(COALESCE(window_name,'')),screenpipe_fts_normalize(COALESCE(browser_url,'')) FROM frames WHERE id BETWEEN ? AND ? AND full_text IS NOT NULL AND full_text!=''")
         .bind(first).bind(last).execute(&mut *conn).await?;
     sqlx::query("UPDATE storage_metadata SET maintenance=0,staging_bytes=staging_bytes+COALESCE((SELECT sum(bytes) FROM frame_payloads WHERE frame_id BETWEEN ? AND ? AND bytes<=record_limit),0)").bind(first).bind(last).execute(conn).await?;
     Ok(())
@@ -239,11 +239,13 @@ const EMPTY_SURFACES: &str = "(CASE WHEN COALESCE(NEW.full_text,'')='' THEN 1 EL
 
 fn triggers() -> String {
     // Version 1's checksum is part of existing generation identities.
-    frame_triggers(false, false)
+    frame_triggers(false, false, false)
 }
 
 // Keep the v1/v4 SQL byte-for-byte stable for installed schema checksums.
-fn frame_triggers(retain_oversized: bool, recording: bool) -> String {
+/// `cjk` rewrites indexed text through `screenpipe_fts_normalize` so the FTS5
+/// tokens match the bigram queries; the older identities above must not change.
+fn frame_triggers(retain_oversized: bool, recording: bool, cjk: bool) -> String {
     let charge = |bytes: &str| {
         if retain_oversized {
             format!("CASE WHEN ({bytes}) <= (SELECT record_limit FROM storage_metadata) THEN ({bytes}) ELSE 0 END")
@@ -284,6 +286,22 @@ fn frame_triggers(retain_oversized: bool, recording: bool) -> String {
         "\n    SELECT CASE WHEN (SELECT staging_bytes>staging_limit FROM storage_metadata)\n        THEN RAISE(ABORT,'frame storage: staging budget reached; capture admission paused') END;"
     };
     let inserted_bytes = if recording { &new_staging_bytes } else { BYTES };
+    // frames_fts is contentless and deletes by rowid, so only the indexed values
+    // need the CJK bigram rewrite to match the query builders.
+    let index = |expression: &str| {
+        if cjk {
+            format!("screenpipe_fts_normalize({expression})")
+        } else {
+            expression.to_owned()
+        }
+    };
+    let insert_values = format!(
+        "NEW.id,{},{},{},{}",
+        index("NEW.full_text"),
+        index("COALESCE(NEW.app_name,'')"),
+        index("COALESCE(NEW.window_name,'')"),
+        index("COALESCE(NEW.browser_url,'')")
+    );
     format!(
         r#"
 CREATE TRIGGER hybrid_frame_insert AFTER INSERT ON frames
@@ -299,7 +317,7 @@ BEGIN{insert_admission}
         payload_detail_present=NEW.accessibility_tree_json IS NOT NULL OR NEW.text_json IS NOT NULL
     WHERE id=NEW.id;
     INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url)
-    SELECT NEW.id,NEW.full_text,COALESCE(NEW.app_name,''),COALESCE(NEW.window_name,''),COALESCE(NEW.browser_url,'')
+    SELECT {insert_values}
     WHERE NEW.full_text IS NOT NULL AND NEW.full_text != '';
 END;
 CREATE TRIGGER hybrid_frame_sealed_guard BEFORE UPDATE OF full_text,accessibility_text,accessibility_tree_json,text_json,app_name,window_name,browser_url ON frames
@@ -322,7 +340,7 @@ BEGIN{update_admission}
     WHERE id=NEW.id;
     DELETE FROM frames_fts WHERE rowid=OLD.id;
     INSERT INTO frames_fts(rowid,full_text,app_name,window_name,browser_url)
-    SELECT NEW.id,NEW.full_text,COALESCE(NEW.app_name,''),COALESCE(NEW.window_name,''),COALESCE(NEW.browser_url,'')
+    SELECT {insert_values}
     WHERE NEW.full_text IS NOT NULL AND NEW.full_text != '';
 END;
 CREATE TRIGGER hybrid_frame_metadata AFTER UPDATE OF timestamp,offset_index,device_name,focused,video_chunk_id,frame_name ON frames
@@ -346,7 +364,7 @@ END;
 pub(crate) async fn upgrade_resident_frames(
     conn: &mut SqliteConnection,
 ) -> Result<(), sqlx::Error> {
-    let sql = frame_triggers(true, false);
+    let sql = frame_triggers(true, false, false);
     let checksum = format!("{:x}", Sha256::digest(format!("{sql}:resident-frames-v1")));
     let installed: Option<String> =
         sqlx::query_scalar("SELECT checksum FROM _hybrid_migrations WHERE version=4")
@@ -390,7 +408,7 @@ pub(crate) async fn upgrade_recording(
     conn: &mut SqliteConnection,
     has_bulk: bool,
 ) -> Result<bool, sqlx::Error> {
-    let sql = frame_triggers(true, true);
+    let sql = frame_triggers(true, true, false);
     let checksum = format!("{:x}", Sha256::digest(format!("{sql}:recording-v6")));
     let installed: Option<String> =
         sqlx::query_scalar("SELECT checksum FROM _hybrid_migrations WHERE version=6")
@@ -434,6 +452,57 @@ pub(crate) async fn ensure_cleanup_indexes(
     } else {
         Ok(false)
     }
+}
+
+/// Install the CJK bigram frame triggers without touching the recorded
+/// identities of the earlier generations.
+///
+/// Those identities are checksums of the pre-bigram SQL, so the rewrite is its
+/// own version: a database that already recorded v1/v4/v6 keeps verifying while
+/// still indexing new captures through `screenpipe_fts_normalize`.
+const CJK_FRAME_TRIGGERS_VERSION: i64 = 8;
+
+pub(crate) async fn upgrade_cjk_fts(
+    conn: &mut SqliteConnection,
+    has_bulk: bool,
+) -> Result<bool, sqlx::Error> {
+    let sql = frame_triggers(true, true, true);
+    let checksum = format!("{:x}", Sha256::digest(format!("{sql}:cjk-bigrams-v1")));
+    let installed: Option<String> =
+        sqlx::query_scalar("SELECT checksum FROM _hybrid_migrations WHERE version=?")
+            .bind(CJK_FRAME_TRIGGERS_VERSION)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(installed) = installed {
+        return if installed == checksum {
+            Ok(false)
+        } else {
+            Err(storage_error("cjk frame schema checksum mismatch"))
+        };
+    }
+    let mut tx = conn.begin().await?;
+    for name in ["insert", "update", "delete", "sealed_guard", "metadata"] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER IF EXISTS hybrid_frame_{name}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *tx)
+        .await?;
+    if has_bulk {
+        // Parquet-owned tables are written by Rust, but their FTS triggers are
+        // part of the same generation; keep the bulk install in step.
+        super::bulk::upgrade_recording(&mut tx).await?;
+    }
+    sqlx::query("INSERT INTO _hybrid_migrations VALUES(?,?)")
+        .bind(CJK_FRAME_TRIGGERS_VERSION)
+        .bind(checksum)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Give tables added by ordinary SQLx migrations the same read tracking as
@@ -598,7 +667,7 @@ mod checkpoint_tests {
             .await
             .unwrap();
             let mut tx = db.begin_immediate_with_retry().await.unwrap();
-            let mut legacy = frame_triggers(true, false);
+            let mut legacy = frame_triggers(true, false, false);
             if had_v5 {
                 let charge = |bytes: &str| {
                     format!("CASE WHEN ({bytes}) <= (SELECT record_limit FROM storage_metadata) THEN ({bytes}) ELSE 0 END")
@@ -734,7 +803,7 @@ mod checkpoint_tests {
                 .await
                 .unwrap();
             }
-            sqlx::raw_sql(sqlx::AssertSqlSafe(frame_triggers(true, recording)))
+            sqlx::raw_sql(sqlx::AssertSqlSafe(frame_triggers(true, recording, false)))
                 .execute(&mut **tx.conn())
                 .await
                 .unwrap();
