@@ -40,9 +40,24 @@ pub fn detect_language(lang_probs: Vec<f32>, languages: Vec<Language>) -> Option
 
     if let Some((code, prob)) = best {
         debug!("detected language {code} (p={prob:.3})");
+        return Some(code);
     }
 
-    best.map(|(code, _)| code)
+    // The allow-list had no candidate at all (whisper returned nan/negative
+    // probabilities, or none of the allowed codes appear in the vector). Falling
+    // through to `None` would hand whisper `auto` and let it pick a language the
+    // user excluded — e.g. a `["zh", "en"]` configuration transcribing as
+    // Japanese. Stay inside the configured set instead.
+    if let Some(first) = languages.first() {
+        debug!(
+            "no allowed language had a probability; keeping the configured {:?}",
+            first
+        );
+        return Some(first.as_lang_code());
+    }
+
+    debug!("no language probability available");
+    None
 }
 
 #[cfg(test)]
@@ -98,5 +113,35 @@ mod tests {
         set(&mut probs, "es", 0.05);
         let lang = detect_language(probs, vec![Language::Portuguese, Language::Spanish]);
         assert_eq!(lang, Some("pt"));
+    }
+
+    #[test]
+    fn chinese_english_allow_list_picks_chinese() {
+        // The common Chinese-user setting: whisper's raw argmax is japanese, but
+        // only the configured pair is eligible, so mandarin wins.
+        let mut probs = zeroed_probs();
+        set(&mut probs, "ja", 0.7);
+        set(&mut probs, "zh", 0.25);
+        set(&mut probs, "en", 0.05);
+        assert_eq!(
+            detect_language(probs, vec![Language::Chinese, Language::English]),
+            Some("zh")
+        );
+    }
+
+    #[test]
+    fn chinese_english_allow_list_never_escapes_to_other_languages() {
+        // Every in-list probability is zero/negative, so no allowed candidate
+        // scores: whisper must still be pinned inside the configured set instead
+        // of being handed `auto` (which could return japanese).
+        let mut probs = zeroed_probs();
+        set(&mut probs, "ja", 0.9);
+        set(&mut probs, "zh", 0.0);
+        set(&mut probs, "en", 0.0);
+        let detected = detect_language(probs, vec![Language::Chinese, Language::English]);
+        assert!(
+            matches!(detected, Some("zh") | Some("en")),
+            "expected zh or en, got {detected:?}"
+        );
     }
 }

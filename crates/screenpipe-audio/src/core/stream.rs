@@ -1115,6 +1115,7 @@ mod from_wav_tests {
             None,
             None,
             false,
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut count = 0;

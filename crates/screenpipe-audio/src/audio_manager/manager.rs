@@ -1352,6 +1352,9 @@ impl AudioManager {
         let metrics = self.metrics.clone();
         let meeting_audio_tap = self.meeting_audio_tap.clone();
         let screenpipe_aec_enabled = options.screenpipe_aec_enabled;
+        // Fallback target for a segment the transcription channel refuses: the
+        // recorder writes it here and reconciliation transcribes it later.
+        let recorder_output_path = options.output_path.clone();
         // Used only on macOS to demote a runtime-dead VPIO device to the HAL path.
         #[cfg(target_os = "macos")]
         let device_manager = self.device_manager.clone();
@@ -1368,6 +1371,7 @@ impl AudioManager {
                 Some(meeting_audio_tap),
                 Some(device_manager_clone),
                 screenpipe_aec_enabled,
+                recorder_output_path,
             ))
             .await;
 

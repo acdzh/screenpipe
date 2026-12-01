@@ -110,6 +110,11 @@ fn meeting_frame_from_recorder_output(
 /// The batch vs realtime distinction is in the processing layer (manager.rs):
 /// - Realtime: transcribe immediately after each segment
 /// - Batch: persist to disk, defer transcription until meeting ends
+///
+/// `output_path` is the audio data directory. It is the fallback target when the
+/// transcription queue is full: the segment is encoded there and handed to the
+/// reconciliation sweep instead of being dropped.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_record_and_transcribe(
     audio_stream: Arc<AudioStream>,
     duration: Duration,
@@ -119,6 +124,7 @@ pub async fn run_record_and_transcribe(
     live_audio_tap: Option<MeetingAudioTap>,
     device_manager: Option<Arc<crate::device::device_manager::DeviceManager>>,
     screenpipe_aec_enabled: bool,
+    output_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let device_name = audio_stream.device.to_string();
     let is_input = audio_stream.device.device_type == DeviceType::Input;
@@ -342,6 +348,7 @@ pub async fn run_record_and_transcribe(
                 &metrics,
                 true, // aec_active = true (16kHz)
                 false,
+                output_path.as_deref(),
             )
             .await?;
             segment_start_time = now_epoch_secs();
@@ -358,6 +365,7 @@ pub async fn run_record_and_transcribe(
             &metrics,
             true, // aec_active = true
             true,
+            output_path.as_deref(),
         )
         .await
         {
@@ -503,6 +511,7 @@ pub async fn run_record_and_transcribe(
                 &metrics,
                 false, // aec_active = false
                 false,
+                output_path.as_deref(),
             )
             .await?;
             segment_start_time = now_epoch_secs();
@@ -518,6 +527,7 @@ pub async fn run_record_and_transcribe(
             &metrics,
             false,
             true,
+            output_path.as_deref(),
         )
         .await
         {
@@ -772,6 +782,13 @@ fn now_epoch_millis() -> u64 {
 
 /// Send the collected audio to the Whisper channel and keep the overlap tail.
 /// Clears `collected_audio` down to the overlap on success.
+///
+/// When the channel stays full past the backpressure window the segment is NOT
+/// dropped: it is encoded to disk and queued for reconciliation, so a slow
+/// transcription engine delays audio instead of losing it (see AGENTS.md hot
+/// path rules). Dropping is reserved for the cases where the fallback itself
+/// fails (no output dir configured, encode error).
+#[allow(clippy::too_many_arguments)]
 async fn flush_audio(
     collected_audio: &mut Vec<f32>,
     overlap_samples: usize,
@@ -782,6 +799,7 @@ async fn flush_audio(
     metrics: &Arc<AudioPipelineMetrics>,
     aec_active: bool,
     final_flush: bool,
+    output_path: Option<&std::path::Path>,
 ) -> Result<()> {
     if collected_audio.is_empty() {
         return Ok(());
@@ -806,10 +824,13 @@ async fn flush_audio(
     let sample_count = send_data.len();
     let duration_seconds = sample_count as f64 / sample_rate as f64;
     let flush_kind = if final_flush { "final" } else { "regular" };
+    // One Arc shared by the channel send and the on-disk fallback, so a rejected
+    // segment never costs a second copy of the buffer.
+    let send_data = Arc::new(send_data);
     match tokio::time::timeout(
         Duration::from_secs(30),
         whisper_sender.send_async(AudioInput {
-            data: Arc::new(send_data),
+            data: send_data.clone(),
             device: audio_stream.device.clone(),
             sample_rate,
             channels: RECORDER_OUTPUT_CHANNELS,
@@ -833,15 +854,115 @@ async fn flush_audio(
             return Err(anyhow!("Whisper channel disconnected"));
         }
         Err(_) => {
-            metrics.record_channel_full();
-            warn!(
-                    "audio recorder {} flush queue failed for {}: samples={}, sample_rate={}Hz, duration={:.3}s, cause=whisper channel still full after 30s; dropping audio segment",
-                    flush_kind, device_name, sample_count, sample_rate, duration_seconds
-                );
+            // Queue full for 30s: the transcription consumer is the bottleneck.
+            // Persist the recording and let the reconciliation sweep pick it up.
+            let deferred = defer_chunk_to_disk(
+                send_data,
+                sample_rate,
+                audio_stream,
+                capture_timestamp,
+                device_name,
+                output_path,
+            )
+            .await;
+            match deferred {
+                Some(file_path) => {
+                    metrics.record_deferred_to_disk();
+                    warn!(
+                        "audio recorder {} flush queue full for {}: samples={}, sample_rate={}Hz, duration={:.3}s, capture_timestamp={}, cause=whisper channel still full after 30s; persisted to {} and queued for reconciliation",
+                        flush_kind, device_name, sample_count, sample_rate, duration_seconds, capture_timestamp, file_path
+                    );
+                }
+                None => {
+                    metrics.record_channel_full();
+                    error!(
+                        "audio recorder {} flush queue failed for {}: samples={}, sample_rate={}Hz, duration={:.3}s, capture_timestamp={}, cause=whisper channel still full after 30s and the on-disk fallback did not produce a file; audio segment lost",
+                        flush_kind, device_name, sample_count, sample_rate, duration_seconds, capture_timestamp
+                    );
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Encode a segment the transcription queue refused and register it for
+/// background recovery.
+///
+/// Returns the audio file path on success. `None` means the on-disk fallback
+/// itself failed (no output directory, resample error, encode error) — the
+/// caller counts that as a genuine drop.
+async fn defer_chunk_to_disk(
+    data: Arc<Vec<f32>>,
+    sample_rate: u32,
+    audio_stream: &Arc<AudioStream>,
+    capture_timestamp: u64,
+    device_name: &str,
+    output_path: Option<&std::path::Path>,
+) -> Option<String> {
+    let data_dir = output_path?;
+    let resampled = if sample_rate != crate::transcription::stt::SAMPLE_RATE {
+        match crate::utils::audio::resample(
+            data.as_ref(),
+            sample_rate,
+            crate::transcription::stt::SAMPLE_RATE,
+        ) {
+            Ok(samples) => samples,
+            Err(error) => {
+                error!(
+                    "audio recorder: resample for on-disk fallback failed for {}: {}",
+                    device_name, error
+                );
+                return None;
+            }
+        }
+    } else {
+        data.as_ref().clone()
+    };
+
+    let device = audio_stream.device.to_string();
+    let out = data_dir.to_path_buf();
+    let write_out = out.clone();
+    let capture_dt = chrono::DateTime::from_timestamp(capture_timestamp as i64, 0);
+    let write_result = tokio::task::spawn_blocking(move || {
+        crate::utils::ffmpeg::write_audio_to_new_file(
+            &resampled,
+            crate::transcription::stt::SAMPLE_RATE,
+            &device,
+            &write_out,
+            capture_dt,
+        )
+    })
+    .await;
+
+    match write_result {
+        Ok(Ok(path)) => {
+            // Marker only — the reconciliation sweep re-inserts the audio_chunks
+            // row and transcribes it. The marker write runs on a blocking thread.
+            crate::audio_manager::reconciliation::persist_orphaned_chunk(
+                &out,
+                path.clone(),
+                capture_dt,
+            )
+            .await;
+            Some(path)
+        }
+        Ok(Err(error)) => {
+            error!(
+                "audio recorder: on-disk fallback encode failed for {}: {:?}",
+                device_name, error
+            );
+            None
+        }
+        Err(error) => {
+            error!(
+                "audio recorder: on-disk fallback worker failed for {}: {}",
+                device_name, error
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -867,6 +988,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         ));
         while sender.receiver_count() == 0 {
             tokio::task::yield_now().await;
@@ -919,6 +1041,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         ));
         while sender.receiver_count() == 0 {
             tokio::task::yield_now().await;
@@ -984,6 +1107,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         ));
         while sender.receiver_count() == 0 {
             tokio::task::yield_now().await;
@@ -1043,6 +1167,7 @@ mod tests {
                     None,
                     None,
                     aec,
+                    None,
                 )
                 .await
             }
@@ -1184,6 +1309,7 @@ mod tests {
                 &Arc::new(AudioPipelineMetrics::new()),
                 false,
                 true,
+                None,
             )
             .await
             .expect("final flush success");
@@ -1202,6 +1328,7 @@ mod tests {
                 &Arc::new(AudioPipelineMetrics::new()),
                 false,
                 true,
+                None,
             )
             .await
             .expect_err("disconnected queue must fail");
@@ -1242,6 +1369,7 @@ mod tests {
             &metrics,
             false,
             false,
+            None,
         );
         let drain = async {
             // This runs on the same thread as flush. A blocking send prevents
@@ -1466,6 +1594,7 @@ mod tests {
                     Some(meeting_tap),
                     None,
                     false,
+                    None,
                 )
                 .await
             }
@@ -1547,6 +1676,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )
                 .await
             }

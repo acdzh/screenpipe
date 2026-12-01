@@ -104,10 +104,14 @@ pub async fn record_and_transcribe(
         None,
         None,
         false,
+        None,
     )
     .await
 }
 
+/// `output_path` is the audio data directory used to persist a segment when the
+/// transcription channel is full. Pass `None` only in tests: production capture
+/// must always have a fallback so a slow engine cannot drop recorded audio.
 pub async fn record_and_transcribe_with_live_tap(
     audio_stream: Arc<AudioStream>,
     duration: std::time::Duration,
@@ -117,6 +121,7 @@ pub async fn record_and_transcribe_with_live_tap(
     live_audio_tap: Option<crate::meeting_streaming::MeetingAudioTap>,
     device_manager: Option<Arc<crate::device::device_manager::DeviceManager>>,
     screenpipe_aec_enabled: bool,
+    output_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
     run_record_and_transcribe::run_record_and_transcribe(
         audio_stream,
@@ -127,6 +132,7 @@ pub async fn record_and_transcribe_with_live_tap(
         live_audio_tap,
         device_manager,
         screenpipe_aec_enabled,
+        output_path,
     )
     .await
 }

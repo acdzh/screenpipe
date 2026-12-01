@@ -213,11 +213,15 @@ fn rate_limit_retry_delay(headers: &reqwest::header::HeaderMap, attempt: u32) ->
 /// Build the OpenAI-compatible transcription URL from a user-provided base
 /// endpoint. Keeping this in the shared request path means the settings
 /// verification request and production transcription use the exact same URL.
+///
+/// Providers publish their base URL both with and without the `/v1` suffix
+/// (`https://api.siliconflow.cn` and `https://api.siliconflow.cn/v1`), and users
+/// paste whichever one the docs show. A trailing `/v1` is treated as the version
+/// prefix instead of being doubled into `/v1/v1/audio/transcriptions`.
 fn transcription_url(endpoint: &str) -> String {
-    format!(
-        "{}/v1/audio/transcriptions",
-        endpoint.trim().trim_end_matches('/')
-    )
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{}/v1/audio/transcriptions", base.trim_end_matches('/'))
 }
 
 /// Whether a transport-level error is transient (worth retrying) rather than
@@ -726,6 +730,24 @@ mod tests {
         assert_eq!(
             transcription_url("  http://127.0.0.1:8080/  "),
             "http://127.0.0.1:8080/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn transcription_url_accepts_a_documented_v1_base_url() {
+        // Providers advertise their OpenAI-compatible base as `.../v1`; it must
+        // not become `.../v1/v1/audio/transcriptions`.
+        assert_eq!(
+            transcription_url("https://api.siliconflow.cn/v1"),
+            "https://api.siliconflow.cn/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            transcription_url("https://api.siliconflow.cn/v1/"),
+            "https://api.siliconflow.cn/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            transcription_url("http://127.0.0.1:8000/v1"),
+            "http://127.0.0.1:8000/v1/audio/transcriptions"
         );
     }
 

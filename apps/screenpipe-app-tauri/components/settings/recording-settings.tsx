@@ -83,6 +83,7 @@ import {
 import {
   Check,
   ChevronsUpDown,
+  Clock,
   Eye,
   Languages,
   Mic,
@@ -227,6 +228,45 @@ const getOpenAICompatibleDraft = (settings: Settings): OpenAICompatibleDraft => 
   headers: settings.openaiCompatibleHeaders || undefined,
   rawAudio: settings.openaiCompatibleRawAudio || false,
 });
+
+/**
+ * One-click OpenAI-compatible endpoints that handle Chinese well. Only the
+ * endpoint and model are filled in — the user still supplies their own API key
+ * and confirms with "Test and enable", so a preset can never silently point
+ * recording at a server the user did not verify.
+ */
+type OpenAICompatiblePreset = {
+  id: string;
+  label: string;
+  detail: string;
+  endpoint: string;
+  model: string;
+};
+
+const OPENAI_COMPATIBLE_PRESETS: OpenAICompatiblePreset[] = [
+  {
+    id: "siliconflow-sensevoice",
+    label: "SiliconFlow SenseVoice",
+    detail: "Chinese/English, cloud",
+    endpoint: "https://api.siliconflow.cn/v1",
+    model: "FunAudioLLM/SenseVoiceSmall",
+  },
+  {
+    id: "mlx-audio-local",
+    label: "Local MLX Audio",
+    detail: "Apple Silicon GPU, runs locally",
+    endpoint: "http://127.0.0.1:8000/v1",
+    model: "mlx-community/Qwen3-ASR-0.6B-8bit",
+  },
+];
+
+/**
+ * `fetchOpenAIModels` appends `/v1/models` itself, so a base URL that already
+ * ends in `/v1` — the form providers document and what the presets fill in —
+ * would request `/v1/v1/models` and 404.
+ */
+const modelsListBase = (endpoint: string): string =>
+  endpoint.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
 
 const TRANSCRIPTION_ENGINE_LABELS: Record<string, string> = {
   "screenpipe-cloud": "Screenpipe Cloud",
@@ -2170,10 +2210,10 @@ export function RecordingSettings({ section }: { section: RecordingSettingsSecti
       setIsMacOS(currentPlatform === "macos");
       setIsWindows(currentPlatform === "windows");
       setPlatformReady(true);
-      // Auto-migrate macOS users off qwen3-asr (CPU-only, no Metal support)
-      if (currentPlatform === "macos" && settings.audioTranscriptionEngine === "qwen3-asr") {
-        handleSettingsChange({ audioTranscriptionEngine: "whisper-large-v3-turbo-quantized" }, true);
-      }
+      // macOS keeps qwen3-asr selectable: it runs on CPU there, which is slower
+      // but correct, and silently rewriting the user's saved engine swap their
+      // transcription model without consent. The dropdown labels the cost so
+      // the choice stays informed.
     };
     checkPlatform();
   }, []);
@@ -2518,6 +2558,21 @@ export function RecordingSettings({ section }: { section: RecordingSettingsSecti
     handleSettingsChange(newSettings, true);
   };
 
+  /**
+   * Switch between immediate per-chunk transcription ("realtime") and delayed
+   * background reconciliation ("batch"), restarting the audio pipeline so the
+   * new mode applies right away.
+   */
+  const handleTranscriptionModeChange = useCallback(
+    (value: string) => {
+      if (value !== "realtime" && value !== "batch") {
+        return;
+      }
+      handleSettingsChange({ transcriptionMode: value }, true);
+    },
+    [handleSettingsChange]
+  );
+
   const updateOpenAICompatibleDraft = (
     updates: Partial<OpenAICompatibleDraft>
   ) => {
@@ -2525,6 +2580,28 @@ export function RecordingSettings({ section }: { section: RecordingSettingsSecti
     setIsOpenAICompatibleSetupOpen(true);
     setOpenAICompatibleDraft((current) => ({ ...current, ...updates }));
   };
+
+  /**
+   * Fill endpoint + model from a preset. The API key is left untouched (each
+   * provider has its own key) and the draft stays in the unverified state, so
+   * the user still has to run "Test and enable" before it applies.
+   */
+  const handleApplyOpenAICompatiblePreset = useCallback(
+    (preset: OpenAICompatiblePreset) => {
+      setOpenAICompatibleTestError(null);
+      setIsOpenAICompatibleSetupOpen(true);
+      setOpenAICompatibleDraft((current) => ({
+        ...current,
+        endpoint: preset.endpoint,
+        model: preset.model,
+      }));
+      void fetchOpenAIModels(
+        modelsListBase(preset.endpoint),
+        openAICompatibleDraft.apiKey
+      );
+    },
+    [fetchOpenAIModels, openAICompatibleDraft.apiKey]
+  );
 
   const handleTestAndEnableOpenAICompatible = async () => {
     setIsTestingOpenAICompatible(true);
@@ -2860,7 +2937,9 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                       <SelectItem value="whisper-large-v3-turbo-quantized">Whisper Turbo (fast)</SelectItem>
                       <SelectItem value="whisper-tiny">Whisper Tiny</SelectItem>
                       <SelectItem value="whisper-tiny-quantized">Whisper Tiny (fast)</SelectItem>
-                      {!isMacOS && <SelectItem value="qwen3-asr">Qwen3-ASR</SelectItem>}
+                      <SelectItem value="qwen3-asr">
+                        Qwen3-ASR{isMacOS ? ui(" (CPU, high usage on macOS)") : ""}
+                      </SelectItem>
                       <SelectItem value="parakeet">Parakeet{isMacOS ? ui(" (experimental)") : ""}</SelectItem>
                     </SelectGroup>
                     <SelectGroup>
@@ -2872,6 +2951,41 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                 </Select>
               </div>
             </div>
+            {settings.audioTranscriptionEngine !== "disabled" && (
+              <div className="mt-2.5 pt-2.5 border-t border-border/50 flex items-center justify-between">
+                <div className="flex items-center space-x-2.5">
+                  <Clock className="h-4 w-4 text-muted-foreground shrink-0" />
+                  <h4 className="text-xs font-medium text-foreground flex items-center gap-1.5">
+                    {ui("Transcription mode")}
+                    <HelpTooltip
+                      text={ui(
+                        "Realtime transcribes each 30s audio chunk immediately so it appears on the timeline right away. Batch defers transcription to background sweeps (~10 min delay) to save battery on slower CPUs."
+                      )}
+                    />
+                  </h4>
+                </div>
+                <Select
+                  value={
+                    settings.transcriptionMode === "realtime"
+                      ? "realtime"
+                      : "batch"
+                  }
+                  onValueChange={handleTranscriptionModeChange}
+                >
+                  <SelectTrigger className="w-[200px] h-7 text-xs">
+                    <SelectValue placeholder={ui("Select mode")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="realtime">
+                      {ui("Realtime (immediate)")}
+                    </SelectItem>
+                    <SelectItem value="batch">
+                      {ui("Batch (background delay)")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
             {audioEngineResolution.fallbackReason && (
               <Alert
                 data-testid="audio-engine-fallback-alert"
@@ -2958,16 +3072,47 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                     </AlertDescription>
                   </Alert>
                 )}
+                {/* Quick presets: fill endpoint + model, never the API key, and
+                    never activate — "Test and enable" still gates the switch. */}
+                <div className="space-y-1">
+                  <span className="text-xs text-muted-foreground">{ui("Quick presets")}</span>
+                  <div className="flex flex-wrap gap-1">
+                    {OPENAI_COMPATIBLE_PRESETS.map((preset) => (
+                      <Button
+                        key={preset.id}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        title={`${preset.endpoint} · ${preset.model}`}
+                        onClick={() => handleApplyOpenAICompatiblePreset(preset)}
+                      >
+                        <Zap className="mr-1.5 h-3 w-3" />
+                        {preset.label}
+                        <span className="ml-1.5 text-muted-foreground">{preset.detail}</span>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* API Endpoint Input */}
                 <ValidatedInput
                   id="openaiCompatibleEndpoint"
                   label=""
                   value={openAICompatibleDraft.endpoint}
                   onChange={(value: string) => updateOpenAICompatibleDraft({ endpoint: value })}
-                  onBlur={() => fetchOpenAIModels(openAICompatibleDraft.endpoint, openAICompatibleDraft.apiKey)}
+                  onBlur={() =>
+                    fetchOpenAIModels(
+                      modelsListBase(openAICompatibleDraft.endpoint),
+                      openAICompatibleDraft.apiKey
+                    )
+                  }
                   onKeyDown={(e: React.KeyboardEvent) => {
                     if (e.key === 'Enter') {
-                      fetchOpenAIModels(openAICompatibleDraft.endpoint, openAICompatibleDraft.apiKey);
+                      fetchOpenAIModels(
+                        modelsListBase(openAICompatibleDraft.endpoint),
+                        openAICompatibleDraft.apiKey
+                      );
                     }
                   }}
                   placeholder={ui("API Endpoint (e.g., http://127.0.0.1:8080)")}

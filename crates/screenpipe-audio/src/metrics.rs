@@ -16,6 +16,12 @@ pub struct AudioPipelineMetrics {
     pub chunks_sent: AtomicU64,
     /// Audio chunks dropped because the transcription channel was full
     pub chunks_channel_full: AtomicU64,
+    /// Audio chunks the transcription channel refused within the backpressure
+    /// window, but which the recorder persisted to disk and queued for
+    /// reconciliation instead of dropping. Counted separately from
+    /// `chunks_channel_full` so "transcription is slow" stops reading as
+    /// "recorded audio was lost".
+    pub chunks_deferred_to_disk: AtomicU64,
     /// Device stream timeouts (no audio data received for >30s)
     pub stream_timeouts: AtomicU64,
     /// Unix-seconds timestamp of the most recent stream timeout (0 = never).
@@ -96,6 +102,7 @@ impl AudioPipelineMetrics {
         Self {
             chunks_sent: AtomicU64::new(0),
             chunks_channel_full: AtomicU64::new(0),
+            chunks_deferred_to_disk: AtomicU64::new(0),
             stream_timeouts: AtomicU64::new(0),
             last_stream_timeout_at: AtomicU64::new(0),
             per_device_stream_timeout_at: RwLock::new(HashMap::new()),
@@ -132,6 +139,12 @@ impl AudioPipelineMetrics {
 
     pub fn record_channel_full(&self) {
         self.chunks_channel_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A chunk the transcription channel could not accept in time was written
+    /// to disk and handed to reconciliation. This is not data loss.
+    pub fn record_deferred_to_disk(&self) {
+        self.chunks_deferred_to_disk.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_stream_timeout(&self, device_name: &str) {
@@ -327,6 +340,7 @@ impl AudioPipelineMetrics {
             // Capture
             chunks_sent,
             chunks_channel_full: self.chunks_channel_full.load(Ordering::Relaxed),
+            chunks_deferred_to_disk: self.chunks_deferred_to_disk.load(Ordering::Relaxed),
             stream_timeouts: self.stream_timeouts.load(Ordering::Relaxed),
             last_stream_timeout_at: self.last_stream_timeout_at.load(Ordering::Relaxed),
             chunks_lagged: self.chunks_lagged.load(Ordering::Relaxed),
@@ -390,6 +404,9 @@ pub struct AudioMetricsSnapshot {
     // Capture stage
     pub chunks_sent: u64,
     pub chunks_channel_full: u64,
+    /// Chunks the transcription channel rejected in time, persisted to disk and
+    /// queued for reconciliation instead of being dropped.
+    pub chunks_deferred_to_disk: u64,
     pub stream_timeouts: u64,
     /// Unix-seconds timestamp of the most recent stream timeout (0 = never).
     /// Recency, unlike the cumulative `stream_timeouts`, tells a current stall
