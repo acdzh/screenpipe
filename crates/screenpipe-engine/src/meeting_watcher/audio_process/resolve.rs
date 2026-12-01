@@ -554,6 +554,34 @@ pub(crate) fn known_native_bundle_platform(field_lower: &str) -> Option<&'static
     if field_lower.contains("skype") {
         return Some("Skype");
     }
+    // Lark / Feishu (飞书 / 飞书会议): native Electron client and standalone
+    // meeting window processes on macOS/Windows.
+    if field_lower.starts_with("com.electron.lark")
+        || field_lower.starts_with("com.electron.feishu")
+        || field_lower.starts_with("com.bytedance.lark")
+        || field_lower.starts_with("com.bytedance.feishu")
+        || field_lower == "lark"
+        || field_lower == "feishu"
+        || field_lower == "lark.exe"
+        || field_lower == "feishu.exe"
+        || field_lower == "larkmeetings.exe"
+        || field_lower.contains("lark meetings")
+        || field_lower.contains("feishu meetings")
+        || field_lower.contains("飞书会议")
+        || field_lower == "飞书"
+    {
+        return Some("Lark");
+    }
+    // Tencent Meeting / VooV Meeting (腾讯会议).
+    if field_lower.starts_with("com.tencent.meeting")
+        || field_lower.contains("tencentmeeting")
+        || field_lower.contains("tencent meeting")
+        || field_lower.contains("voov meeting")
+        || field_lower.contains("wemeet")
+        || field_lower.contains("腾讯会议")
+    {
+        return Some("Tencent Meeting");
+    }
     None
 }
 
@@ -668,6 +696,15 @@ pub(crate) fn platform_name_for_profile(
         "WhatsApp".to_string()
     } else if has_pattern("web.telegram.org") {
         "Telegram".to_string()
+    } else if has_pattern("vc.feishu.cn")
+        || has_pattern("vc.larksuite.com")
+        || has_pattern("vc.larkoffice.com")
+        || has_pattern("meetings.feishu.cn")
+        || has_pattern("meetings.larkoffice.com")
+    {
+        "Lark".to_string()
+    } else if has_pattern("meeting.tencent.com") || has_pattern("voovmeeting.com") {
+        "Tencent Meeting".to_string()
     } else if ids.macos_app_names.contains(&"facetime") {
         "FaceTime".to_string()
     } else if ids.macos_app_names.contains(&"signal") {

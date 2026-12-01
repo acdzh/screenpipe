@@ -594,6 +594,106 @@ pub fn load_detection_profiles() -> Vec<MeetingDetectionProfile> {
             ignore_window_titles: &[],
             requires_call_signal: false,
         },
+        // Lark / Feishu Meetings (飞书会议): native desktop client + web VC.
+        // Ignore the main messaging window titles ("飞书"/"Lark"/"Feishu") during
+        // UI scanning so chat chrome does not trigger false meetings; active calls
+        // open a dedicated "飞书会议" window and hold CoreAudio mic input.
+        MeetingDetectionProfile {
+            app_identifiers: AppIdentifiers {
+                macos_app_names: &[
+                    "飞书会议",
+                    "飞书",
+                    "lark",
+                    "feishu",
+                    "lark meetings",
+                    "feishu meetings",
+                ],
+                windows_process_names: &["feishu.exe", "lark.exe", "larkmeetings.exe"],
+                browser_url_patterns: &[
+                    "vc.feishu.cn",
+                    "vc.larksuite.com",
+                    "vc.larkoffice.com",
+                    "meetings.feishu.cn",
+                    "meetings.larkoffice.com",
+                ],
+                browser_title_patterns: &["飞书会议", "Lark Meetings", "Feishu Meetings"],
+            },
+            call_signals: vec![
+                CallSignal::WindowTitle {
+                    title_contains: "飞书会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "离开会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "结束会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "leave meeting",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "end meeting",
+                },
+                CallSignal::NameContains("离开会议"),
+                CallSignal::NameContains("结束会议"),
+                CallSignal::RoleWithName {
+                    role: "Button",
+                    name_contains: "离开会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "Button",
+                    name_contains: "结束会议",
+                },
+            ],
+            min_signals_required: 1,
+            ignore_window_titles: &["飞书", "lark", "feishu"],
+            requires_call_signal: false,
+        },
+        // Tencent Meeting / VooV Meeting (腾讯会议).
+        MeetingDetectionProfile {
+            app_identifiers: AppIdentifiers {
+                macos_app_names: &[
+                    "tencentmeeting",
+                    "tencent meeting",
+                    "腾讯会议",
+                    "voov meeting",
+                    "wemeet",
+                ],
+                windows_process_names: &["wemeetapp.exe", "tencentmeeting.exe"],
+                browser_url_patterns: &["meeting.tencent.com", "voovmeeting.com"],
+                browser_title_patterns: &["腾讯会议", "Tencent Meeting", "VooV Meeting"],
+            },
+            call_signals: vec![
+                CallSignal::WindowTitle {
+                    title_contains: "腾讯会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "离开会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "结束会议",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "leave meeting",
+                },
+                CallSignal::RoleWithName {
+                    role: "AXButton",
+                    name_contains: "end meeting",
+                },
+                CallSignal::NameContains("离开会议"),
+                CallSignal::NameContains("结束会议"),
+            ],
+            min_signals_required: 1,
+            ignore_window_titles: &[],
+            requires_call_signal: false,
+        },
     ];
     profiles.extend(crate::meeting_watcher::ui_scan::discord_profile());
     profiles
