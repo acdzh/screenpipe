@@ -20,6 +20,12 @@ const MIN_RMS_ENERGY: f32 = 0.015;
 /// prompt window. Entries past this are dropped (whole entries only).
 const INITIAL_PROMPT_CHAR_BUDGET: usize = 800;
 
+/// Simplified Chinese prompt prefix for Whisper when the active language is
+/// `"zh"`. Whisper shares one `<|zh|>` token for both Simplified and Traditional
+/// Chinese and frequently drifts into Traditional characters without a
+/// Simplified prompt anchor.
+const SIMPLIFIED_CHINESE_INITIAL_PROMPT: &str = "以下是普通话的句子。";
+
 /// Known Whisper silence/music hallucinations, matched against a whole
 /// normalized segment (case-folded, punctuation and spacing stripped), never as
 /// a substring. Source: transcripts observed on silent and music-only chunks
@@ -51,6 +57,9 @@ const SILENCE_HALLUCINATIONS: &[&str] = &[
     "the end",
     "silence",
     "subtitles by the amaraorg community",
+    // Guard against Whisper echoing the Simplified Chinese prompt anchor on
+    // silent segments.
+    "以下是普通话的句子",
 ];
 
 /// Segment-level speech evidence thresholds used to decide whether a
@@ -150,6 +159,31 @@ fn build_initial_prompt(vocabulary: &[VocabularyEntry], budget: usize) -> String
     prompt
 }
 
+/// Build the full Whisper `initial_prompt`, prepending a Simplified Chinese
+/// script anchor when the active language is `"zh"` and appending any custom
+/// vocabulary entries within the remaining `budget`.
+fn build_effective_initial_prompt(
+    lang: Option<&str>,
+    vocabulary: &[VocabularyEntry],
+    budget: usize,
+) -> String {
+    if lang != Some("zh") {
+        return build_initial_prompt(vocabulary, budget);
+    }
+    let anchor = SIMPLIFIED_CHINESE_INITIAL_PROMPT;
+    let anchor_len = anchor.chars().count();
+    if anchor_len >= budget {
+        return anchor.to_string();
+    }
+    let remaining = budget.saturating_sub(anchor_len + 1);
+    let vocab_prompt = build_initial_prompt(vocabulary, remaining);
+    if vocab_prompt.is_empty() {
+        anchor.to_string()
+    } else {
+        format!("{} {}", anchor, vocab_prompt)
+    }
+}
+
 /// Processes audio data using the Whisper model to generate transcriptions.
 ///
 /// # Returns
@@ -228,13 +262,12 @@ fn transcribe_sync(
     params.set_debug_mode(false);
     params.set_translate(false);
 
-    // Set initial_prompt from vocabulary to bias Whisper toward custom words.
-    if !vocabulary.is_empty() {
-        let prompt = build_initial_prompt(vocabulary, INITIAL_PROMPT_CHAR_BUDGET);
-        if !prompt.is_empty() {
-            debug!("whisper initial_prompt: {}", prompt);
-            params.set_initial_prompt(prompt.as_str());
-        }
+    // Set initial_prompt: anchor Simplified Chinese when transcribing `"zh"`,
+    // and append any user vocabulary entries within the prompt char budget.
+    let prompt = build_effective_initial_prompt(lang, vocabulary, INITIAL_PROMPT_CHAR_BUDGET);
+    if !prompt.is_empty() {
+        debug!("whisper initial_prompt: {}", prompt);
+        params.set_initial_prompt(prompt.as_str());
     }
 
     whisper_state
