@@ -68,6 +68,8 @@ pub struct VisionManagerConfig {
     /// Skip screenshot pixels/JPEG/OCR while keeping accessibility-tree capture.
     pub disable_screenshots: bool,
     pub focused_window_screenshots: bool,
+    /// Bypass window-level screenshot privacy filtering and SCK window exclusions.
+    pub disable_window_privacy_capture: bool,
     /// Enable the bounded semantic projection worker. Off by default.
     pub enable_semantic_context: bool,
     /// Choose memory, computer-use, or both projections over one capture.
@@ -700,6 +702,7 @@ impl VisionManager {
             jpeg_quality: baseline_q,
             disable_screenshots: self.config.disable_screenshots,
             focused_window_screenshots: self.config.focused_window_screenshots,
+            disable_window_privacy_capture: self.config.disable_window_privacy_capture,
             ..EventDrivenCaptureConfig::default()
         };
         // Mitsukeru fork: apply per-parameter CLI / settings overrides if any.
@@ -757,6 +760,7 @@ impl VisionManager {
                 included_urls: self.config.included_urls.clone(),
                 ignore_incognito_windows: self.config.ignore_incognito_windows,
                 enhanced_incognito_detection: self.config.enhanced_incognito_detection,
+                disable_window_privacy_capture: self.config.disable_window_privacy_capture,
                 snapshot_max_width: max_snapshot_width,
             };
             let hd_handle = self
@@ -1087,6 +1091,7 @@ mod tests {
             screenshot_frame_rate: screenpipe_config::DEFAULT_SCREENSHOT_FRAME_RATE,
             disable_screenshots: false,
             focused_window_screenshots: false,
+            disable_window_privacy_capture: false,
             enable_semantic_context,
             semantic_context_mode: SemanticContextMode::Memory,
             idle_capture_interval_ms: None,

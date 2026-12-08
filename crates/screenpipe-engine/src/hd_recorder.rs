@@ -74,6 +74,8 @@ pub struct HdRecorderConfig {
     pub ignore_incognito_windows: bool,
     /// Let the incognito detector use browser-native APIs (macOS Automation).
     pub enhanced_incognito_detection: bool,
+    /// Skip window exclusion resolution for HD capture when privacy filtering is disabled.
+    pub disable_window_privacy_capture: bool,
     /// Stored snapshot width from `videoQuality` (0 = native). Bounds the HD
     /// stream; independent of the OCR capture width.
     pub snapshot_max_width: u32,
@@ -380,20 +382,24 @@ mod macos {
         let fps = interval_to_fps(controller.snapshot().interval_ms);
 
         // Privacy: exclude ignored windows and blocked-URL windows at the OS
-        // level (parity with capture).
-        let filters = WindowFilters::with_url_rules(
-            &config.ignored_windows,
-            &config.included_windows,
-            &config.ignored_urls,
-            &config.included_urls,
-        );
-        let mut excluded = get_excluded_sck_window_ids(
-            &filters,
-            ExclusionSources {
-                ignore_incognito_windows: config.ignore_incognito_windows,
-                enhanced_incognito_detection: config.enhanced_incognito_detection,
-            },
-        );
+        // level (parity with capture), unless window privacy capture is disabled.
+        let mut excluded = if config.disable_window_privacy_capture {
+            Vec::new()
+        } else {
+            let filters = WindowFilters::with_url_rules(
+                &config.ignored_windows,
+                &config.included_windows,
+                &config.ignored_urls,
+                &config.included_urls,
+            );
+            get_excluded_sck_window_ids(
+                &filters,
+                ExclusionSources {
+                    ignore_incognito_windows: config.ignore_incognito_windows,
+                    enhanced_incognito_detection: config.enhanced_incognito_detection,
+                },
+            )
+        };
         excluded.sort_unstable();
         excluded.dedup();
 

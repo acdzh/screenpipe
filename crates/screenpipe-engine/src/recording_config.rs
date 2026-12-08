@@ -40,6 +40,9 @@ pub struct RecordingConfig {
     /// JPEG writes, and OCR fallback.
     pub disable_screenshots: bool,
     pub focused_window_screenshots: bool,
+    /// Bypass window-level screenshot privacy filtering and SCK window
+    /// exclusion lists so display capture runs directly without scene retries.
+    pub disable_window_privacy_capture: bool,
     /// Opt in to the bounded semantic projection worker. False preserves the
     /// historical capture and database behavior.
     pub enable_semantic_context: bool,
@@ -310,6 +313,7 @@ impl RecordingConfig {
             disable_vision: settings.disable_vision,
             disable_screenshots: settings.disable_screenshots,
             focused_window_screenshots: settings.focused_window_screenshots,
+            disable_window_privacy_capture: settings.disable_window_privacy_capture,
             enable_semantic_context: settings.enable_semantic_context,
             semantic_context_mode: settings.semantic_context_mode,
             disable_timeline: settings.timeline_cache_disabled(),
@@ -577,6 +581,7 @@ impl RecordingConfig {
             screenshot_frame_rate: self.screenshot_frame_rate,
             disable_screenshots: self.disable_screenshots,
             focused_window_screenshots: self.focused_window_screenshots,
+            disable_window_privacy_capture: self.disable_window_privacy_capture,
             enable_semantic_context: self.enable_semantic_context,
             semantic_context_mode: self.semantic_context_mode,
             idle_capture_interval_ms: self.idle_capture_interval_ms,

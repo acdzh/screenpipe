@@ -3960,6 +3960,11 @@ disableScreenshots?: boolean;
  */
 focusedWindowScreenshots?: boolean;
 /**
+ * Bypass window-level screenshot privacy filtering and SCK window exclusion
+ * lists, capturing the full display directly without privacy scene retries.
+ */
+disableWindowPrivacyCapture?: boolean;
+/**
  * Build normalized semantic context from captured accessibility trees.
  * Experimental and opt-in. False preserves the historical capture path
  * without starting a parser worker or writing semantic tables.

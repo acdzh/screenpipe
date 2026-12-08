@@ -323,6 +323,7 @@ pub(crate) struct CaptureParams<'a> {
     pub use_pii_removal: bool,
     pub pause_on_drm_content: bool,
     pub focused_window_screenshots: bool,
+    pub disable_window_privacy_capture: bool,
     pub languages: &'a [screenpipe_core::Language],
     /// Opt-in background semantic parser. None preserves historical capture.
     pub semantic_tx: Option<&'a SemanticProjectionSender>,
@@ -581,6 +582,8 @@ pub struct EventDrivenCaptureConfig {
     /// fallback are skipped.
     pub disable_screenshots: bool,
     pub focused_window_screenshots: bool,
+    /// Bypass window-level screenshot privacy filtering and SCK window exclusions.
+    pub disable_window_privacy_capture: bool,
     /// User-pinned guaranteed-capture floor (ms). When `Some`, this is an
     /// explicit "always capture at least every N ms" choice and it must
     /// survive PowerProfile transitions — a battery-saver switch (whose
@@ -603,6 +606,7 @@ impl Default for EventDrivenCaptureConfig {
             visual_change_threshold: 0.05,   // ~5% difference triggers capture
             disable_screenshots: false,
             focused_window_screenshots: false,
+            disable_window_privacy_capture: false,
             idle_capture_interval_override_ms: None, // follow PowerProfile unless pinned
         }
     }
@@ -1053,6 +1057,7 @@ pub(crate) async fn event_driven_capture_loop(
 
     let screenshots_disabled_by_config = config.disable_screenshots;
     let focused_window_screenshots = config.focused_window_screenshots;
+    let disable_window_privacy_capture = config.disable_window_privacy_capture;
     let mut screenshot_disabled = screenshots_disabled_by_config;
     // Publish the effective state so /health can name an intentional pixel
     // pause instead of blaming Screen Recording permission for it (#5808).
@@ -1190,6 +1195,7 @@ pub(crate) async fn event_driven_capture_loop(
         use_pii_removal,
         pause_on_drm_content,
         focused_window_screenshots,
+        disable_window_privacy_capture,
         languages: &languages,
         semantic_tx: semantic_tx.as_ref(),
     };
@@ -1949,11 +1955,15 @@ pub(crate) async fn event_driven_capture_loop(
                 &monitor_liveness,
                 screenpipe_screen::CaptureLoopStage::ExclusionProbe,
             );
-            let fresh_ids = probe_excluded_sck_window_ids(
-                &capture_params.window_filters,
-                exclusion_sources(capture_params.tree_walker_config),
-            )
-            .await;
+            let fresh_ids = if capture_params.disable_window_privacy_capture {
+                Vec::new()
+            } else {
+                probe_excluded_sck_window_ids(
+                    &capture_params.window_filters,
+                    exclusion_sources(capture_params.tree_walker_config),
+                )
+                .await
+            };
             if fresh_ids != cached_excluded_ids {
                 cached_excluded_ids = fresh_ids;
             }
@@ -3304,6 +3314,7 @@ async fn do_capture(
     // applies its own independent window filtering) rather than storing a
     // frame that may contain a window the user asked to hide.
     let storage_exclusions = if screenshot_disabled
+        || params.disable_window_privacy_capture
         || screenpipe_screen::screenshot_privacy::uses_positive_selection(&params.window_filters)
     {
         Some(Vec::new())
@@ -3358,38 +3369,61 @@ async fn do_capture(
     } else {
         let excluded_ids = storage_exclusions.unwrap_or_default();
 
-        // macOS selects a prepared stream frame with its own policy and scene.
-        // Other platforms retain their existing positive-selection boundary.
-        match capture_monitor_frame_filtered(
-            params.monitor,
-            &params.window_filters,
-            exclusion_sources(params.tree_walker_config),
-            &excluded_ids,
-            capture_needs_fresh_pixels(trigger, context_changed),
-        )
-        .await
-        {
-            Ok(frame) => {
-                debug!(
-                    "screenshot captured in {:?} for monitor {}",
-                    frame.duration, params.monitor_id
-                );
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                {
-                    native_captured_at = Some(frame.captured_at);
-                }
-                frame.image
-            }
-            Err(error)
-                if screenpipe_screen::screenshot_privacy::uses_positive_selection(
-                    &params.window_filters,
-                ) =>
+        if params.disable_window_privacy_capture {
+            match screenpipe_screen::utils::capture_monitor_image_with_freshness(
+                params.monitor,
+                &[],
+                capture_needs_fresh_pixels(trigger, context_changed),
+            )
+            .await
             {
-                debug!("window-filtered screenshot withheld: {error}");
-                skip_pixels_for_unknown_exclusions = true;
-                image::DynamicImage::new_rgba8(1, 1)
+                Ok((image, duration)) => {
+                    debug!(
+                        "screenshot captured directly (privacy capture disabled) in {:?} for monitor {}",
+                        duration, params.monitor_id
+                    );
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        native_captured_at = Some(Utc::now());
+                    }
+                    image
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        } else {
+            // macOS selects a prepared stream frame with its own policy and scene.
+            // Other platforms retain their existing positive-selection boundary.
+            match capture_monitor_frame_filtered(
+                params.monitor,
+                &params.window_filters,
+                exclusion_sources(params.tree_walker_config),
+                &excluded_ids,
+                capture_needs_fresh_pixels(trigger, context_changed),
+            )
+            .await
+            {
+                Ok(frame) => {
+                    debug!(
+                        "screenshot captured in {:?} for monitor {}",
+                        frame.duration, params.monitor_id
+                    );
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        native_captured_at = Some(frame.captured_at);
+                    }
+                    frame.image
+                }
+                Err(error)
+                    if screenpipe_screen::screenshot_privacy::uses_positive_selection(
+                        &params.window_filters,
+                    ) =>
+                {
+                    debug!("window-filtered screenshot withheld: {error}");
+                    skip_pixels_for_unknown_exclusions = true;
+                    image::DynamicImage::new_rgba8(1, 1)
+                }
+                Err(error) => return Err(error),
+            }
         }
     };
     // Preserve the source observation time. Idle samples with an older native

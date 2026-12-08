@@ -456,6 +456,12 @@ pub struct RecordingSettings {
     #[serde(rename = "focusedWindowScreenshots", default)]
     pub focused_window_screenshots: bool,
 
+    /// Bypass window-level screenshot privacy filtering and SCK window
+    /// exclusion lists, capturing the full display directly without privacy
+    /// scene validation retries. Off by default.
+    #[serde(rename = "disableWindowPrivacyCapture", default)]
+    pub disable_window_privacy_capture: bool,
+
     /// Build normalized semantic context from captured accessibility trees.
     /// Experimental and opt-in. False preserves the historical capture path
     /// without starting a parser worker or writing semantic tables.
@@ -1008,6 +1014,7 @@ impl Default for RecordingSettings {
             disable_vision: false,
             disable_screenshots: false,
             focused_window_screenshots: false,
+            disable_window_privacy_capture: false,
             enable_semantic_context: false,
             semantic_context_mode: SemanticContextMode::Memory,
             disable_timeline: false,

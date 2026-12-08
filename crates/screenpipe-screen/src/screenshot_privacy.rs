@@ -125,9 +125,14 @@ pub async fn capture_monitor_frame_filtered(
     fresh: bool,
 ) -> anyhow::Result<CapturedFrame> {
     let start = Instant::now();
-    // macOS 14+ uses the same redacted display stream with or without window
-    // patterns. Keep the older OS and other platforms' existing native paths.
-    if !uses_positive_selection(filters) {
+    let has_active_privacy_rules = !filters.is_empty()
+        || sources.ignore_incognito_windows
+        || sources.enhanced_incognito_detection
+        || !excluded_ids.is_empty();
+    // macOS 14+ uses the redacted display stream when any privacy rule is
+    // active. When no window, URL, incognito, or explicit exclusions are
+    // configured, capture directly to avoid privacy scene validation overhead.
+    if !uses_positive_selection(filters) || !has_active_privacy_rules {
         let (image, duration) =
             crate::utils::capture_monitor_image_with_freshness(monitor, excluded_ids, fresh)
                 .await?;

@@ -122,6 +122,7 @@ export const settingsStoreSchema = z.object({
   disableVision: z.boolean(),
   disableScreenshots: z.boolean().optional(),
   focusedWindowScreenshots: z.boolean().optional(),
+  disableWindowPrivacyCapture: z.boolean().optional(),
   enableSemanticContext: z.boolean().optional(),
   remoteControlPreferences: remoteControlPreferencesSchema.optional(),
   remoteControlPolicy: remoteControlPolicySchema.optional(),

@@ -848,6 +848,7 @@ let DEFAULT_SETTINGS: Settings = {
 			disableVision: false,
 			disableScreenshots: false,
 			focusedWindowScreenshots: false,
+			disableWindowPrivacyCapture: false,
 			enableSemanticContext: true,
 			remoteControlPreferences: {
 				...NEW_INSTALL_REMOTE_CONTROL_PREFERENCES,

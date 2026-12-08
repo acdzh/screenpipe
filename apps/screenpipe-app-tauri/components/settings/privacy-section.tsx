@@ -771,6 +771,13 @@ export function PrivacySection() {
     );
   };
 
+  const handleDisableWindowPrivacyCaptureToggle = useCallback(
+    (checked: boolean) => {
+      handleSettingsChange({ disableWindowPrivacyCapture: checked }, true);
+    },
+    [handleSettingsChange],
+  );
+
   const enhancedIncognitoDetection = Boolean(
     settings.enhancedIncognitoDetection ?? false,
   );
@@ -1184,6 +1191,31 @@ export function PrivacySection() {
                 onCheckedChange={handleIncognitoToggle}
               />
             </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Direct display capture without window-level privacy redaction */}
+      <Card>
+        <CardContent className="px-3 py-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center space-x-2.5">
+              <Shield className="h-4 w-4 text-muted-foreground shrink-0" />
+              <div>
+                <h3 className="text-sm font-medium text-foreground flex items-center gap-1.5">
+                  Bypass Window Privacy Capture
+                  <HelpTooltip text={ui("captures displays directly without window-level screenshot privacy redaction or ScreenCaptureKit window exclusion lists. reduces WindowServer and capture overhead when window filtering is not needed.")} />
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  Capture full displays directly without window exclusion filtering
+                </p>
+              </div>
+            </div>
+            <Switch
+              id="disableWindowPrivacyCapture"
+              checked={Boolean(settings.disableWindowPrivacyCapture ?? false)}
+              onCheckedChange={handleDisableWindowPrivacyCaptureToggle}
+            />
           </div>
         </CardContent>
       </Card>
