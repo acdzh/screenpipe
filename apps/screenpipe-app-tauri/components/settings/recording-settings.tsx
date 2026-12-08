@@ -2210,10 +2210,8 @@ export function RecordingSettings({ section }: { section: RecordingSettingsSecti
       setIsMacOS(currentPlatform === "macos");
       setIsWindows(currentPlatform === "windows");
       setPlatformReady(true);
-      // macOS keeps qwen3-asr selectable: it runs on CPU there, which is slower
-      // but correct, and silently rewriting the user's saved engine swap their
-      // transcription model without consent. The dropdown labels the cost so
-      // the choice stays informed.
+      // macOS runs qwen3-asr via GGML Metal (supporting local GGUF overrides
+      // such as 1.7B), so keep it selectable without rewriting the saved engine.
     };
     checkPlatform();
   }, []);
@@ -2938,7 +2936,7 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                       <SelectItem value="whisper-tiny">Whisper Tiny</SelectItem>
                       <SelectItem value="whisper-tiny-quantized">Whisper Tiny (fast)</SelectItem>
                       <SelectItem value="qwen3-asr">
-                        Qwen3-ASR{isMacOS ? ui(" (CPU, high usage on macOS)") : ""}
+                        Qwen3-ASR{isMacOS ? " (Metal)" : ""}
                       </SelectItem>
                       <SelectItem value="parakeet">Parakeet{isMacOS ? ui(" (experimental)") : ""}</SelectItem>
                     </SelectGroup>
