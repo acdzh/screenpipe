@@ -20,7 +20,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json as JsonResponse, Response},
 };
-use screenpipe_audio::transcription::engine::TranscriptionEngine;
 use screenpipe_audio::utils::ffmpeg::read_audio_from_file;
 use serde::Serialize;
 use serde_json::json;
@@ -180,17 +179,9 @@ pub async fn transcribe_handler(
                 );
             }
         };
-        let deepgram_config = audio_manager.deepgram_config().await;
-        let openai_compatible_config = audio_manager.openai_compatible_config().await;
-        let languages = audio_manager.languages().await;
-        match TranscriptionEngine::new(
-            engine,
-            deepgram_config,
-            openai_compatible_config,
-            languages,
-            vec![],
-        )
-        .await
+        match audio_manager
+            .resolve_transcription_engine(engine, vec![])
+            .await
         {
             Ok(e) => e,
             Err(e) => {

@@ -2184,6 +2184,78 @@ impl AudioManager {
         self.engine.read().await.clone()
     }
 
+    /// Resolves a `TranscriptionEngine` for `requested` without reloading the
+    /// underlying model when a matching instance is already loaded.
+    ///
+    /// - `requested`: Target transcription engine variant.
+    /// - `vocabulary`: Optional per-request vocabulary override; when empty,
+    ///   preserves the shared engine's configured vocabulary.
+    /// - Returns a ready `TranscriptionEngine` handle sharing the cached model
+    ///   whenever `requested` matches the active or configured engine.
+    pub async fn resolve_transcription_engine(
+        &self,
+        requested: Arc<AudioTranscriptionEngine>,
+        vocabulary: Vec<crate::transcription::VocabularyEntry>,
+    ) -> Result<TranscriptionEngine> {
+        if let Some(shared) = self.transcription_engine_instance().await {
+            if runtime_transcription_config_matches(requested.as_ref(), &shared.config()) {
+                if vocabulary.is_empty() {
+                    return Ok(shared);
+                }
+                return Ok(shared.with_vocabulary(vocabulary));
+            }
+        }
+
+        // Snapshot options and release the read guard before acquiring the
+        // engine build gate to avoid lock inversion with `apply_options`.
+        let (
+            configured_engine,
+            deepgram_config,
+            openai_compatible_config,
+            languages,
+            default_vocabulary,
+        ) = {
+            let options = self.options.read().await;
+            (
+                options.transcription_engine.clone(),
+                options.deepgram_config.clone(),
+                options.openai_compatible_config.clone(),
+                options.languages.clone(),
+                options.vocabulary.clone(),
+            )
+        };
+
+        if runtime_transcription_config_matches(requested.as_ref(), configured_engine.as_ref()) {
+            let acquisition = self
+                .get_or_create_transcription_engine(
+                    configured_engine,
+                    deepgram_config,
+                    openai_compatible_config,
+                    languages,
+                    default_vocabulary,
+                )
+                .await?;
+            if vocabulary.is_empty() {
+                return Ok(acquisition.engine);
+            }
+            return Ok(acquisition.engine.with_vocabulary(vocabulary));
+        }
+
+        let effective_vocabulary = if vocabulary.is_empty() {
+            default_vocabulary
+        } else {
+            vocabulary
+        };
+        TranscriptionEngine::new(
+            requested,
+            deepgram_config,
+            openai_compatible_config,
+            languages,
+            effective_vocabulary,
+        )
+        .await
+    }
+
     /// Returns the current transcription engine config.
     pub async fn transcription_engine(&self) -> Arc<AudioTranscriptionEngine> {
         self.options.read().await.transcription_engine.clone()

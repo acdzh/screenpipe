@@ -10,7 +10,6 @@ use axum::{
 use chrono::{DateTime, NaiveDateTime, Utc};
 use oasgen::{oasgen, OaSchema};
 use screenpipe_audio::core::engine::AudioTranscriptionEngine;
-use screenpipe_audio::transcription::engine::TranscriptionEngine;
 use screenpipe_audio::transcription::VocabularyEntry;
 use screenpipe_db::{AudioChunkInfo, NewMeetingTranscriptSegment};
 use serde::{Deserialize, Serialize};
@@ -329,10 +328,6 @@ pub async fn retranscribe_handler(
         audio_manager.transcription_engine().await
     };
 
-    let deepgram_config = audio_manager.deepgram_config().await;
-    let openai_compatible_config = audio_manager.openai_compatible_config().await;
-    let languages = audio_manager.languages().await;
-
     // Build effective vocabulary: user-provided + prompt words as bias entries
     let mut effective_vocabulary = vocabulary;
     if let Some(ref prompt) = request.prompt {
@@ -347,15 +342,11 @@ pub async fn retranscribe_handler(
         }
     }
 
-    // 3. Build unified TranscriptionEngine for this retranscription request
-    let transcription_engine = match TranscriptionEngine::new(
-        engine.clone(),
-        deepgram_config,
-        openai_compatible_config,
-        languages,
-        effective_vocabulary,
-    )
-    .await
+    // 3. Reuse the shared TranscriptionEngine when the model matches to avoid
+    // reloading local GPU models on every batch request.
+    let transcription_engine = match audio_manager
+        .resolve_transcription_engine(engine.clone(), effective_vocabulary)
+        .await
     {
         Ok(e) => e,
         Err(e) => {
@@ -558,17 +549,10 @@ pub async fn retranscribe_meeting_handler(
         request.prompt,
     );
 
-    let deepgram_config = state.audio_manager.deepgram_config().await;
-    let openai_compatible_config = state.audio_manager.openai_compatible_config().await;
-    let languages = state.audio_manager.languages().await;
-    let transcription_engine = match TranscriptionEngine::new(
-        engine.clone(),
-        deepgram_config,
-        openai_compatible_config,
-        languages,
-        vocabulary,
-    )
-    .await
+    let transcription_engine = match state
+        .audio_manager
+        .resolve_transcription_engine(engine.clone(), vocabulary)
+        .await
     {
         Ok(engine) => engine,
         Err(e) => {

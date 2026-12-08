@@ -965,6 +965,67 @@ impl TranscriptionEngine {
             Self::Disabled => AudioTranscriptionEngine::Disabled,
         }
     }
+
+    /// Clones this engine handle with a request-specific `vocabulary` while
+    /// reusing the underlying loaded model (`Arc`), avoiding any model reload.
+    /// Returns a new `TranscriptionEngine` handle sharing the same backend state.
+    pub fn with_vocabulary(&self, vocabulary: Vec<VocabularyEntry>) -> Self {
+        match self {
+            Self::Whisper {
+                context,
+                config,
+                languages,
+                ..
+            } => Self::Whisper {
+                context: context.clone(),
+                config: config.clone(),
+                languages: languages.clone(),
+                vocabulary,
+            },
+            #[cfg(feature = "qwen3-asr")]
+            Self::Qwen3Asr { model, .. } => Self::Qwen3Asr {
+                model: model.clone(),
+                vocabulary,
+            },
+            #[cfg(feature = "parakeet")]
+            Self::Parakeet { model, .. } => Self::Parakeet {
+                model: model.clone(),
+                vocabulary,
+            },
+            #[cfg(feature = "parakeet-mlx")]
+            Self::ParakeetMlx { model, .. } => Self::ParakeetMlx {
+                model: model.clone(),
+                vocabulary,
+            },
+            Self::Deepgram {
+                config, languages, ..
+            } => Self::Deepgram {
+                config: config.clone(),
+                languages: languages.clone(),
+                vocabulary,
+            },
+            Self::OpenAICompatible {
+                endpoint,
+                api_key,
+                model,
+                client,
+                languages,
+                headers,
+                raw_audio,
+                ..
+            } => Self::OpenAICompatible {
+                endpoint: endpoint.clone(),
+                api_key: api_key.clone(),
+                model: model.clone(),
+                client: client.clone(),
+                languages: languages.clone(),
+                vocabulary,
+                headers: headers.clone(),
+                raw_audio: *raw_audio,
+            },
+            Self::Disabled => Self::Disabled,
+        }
+    }
 }
 
 /// Per-thread transcription session. Holds `WhisperState` (which is `!Send`)
