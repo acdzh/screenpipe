@@ -239,6 +239,32 @@ fn parakeet_keyterms(vocabulary: &[VocabularyEntry]) -> Vec<String> {
         .collect()
 }
 
+/// Resolve a local directory containing a custom Qwen3-ASR GGUF model (e.g. Qwen3-ASR-1.7B).
+/// Checks `SCREENPIPE_QWEN3_ASR_GGUF_DIR` first, then `~/.screenpipe/models/qwen3-asr`.
+/// Returns `Some(dir)` only when the directory exists and contains at least one `.gguf` file.
+#[cfg(all(feature = "qwen3-asr", target_os = "macos", feature = "metal"))]
+fn resolve_local_qwen3_gguf_dir() -> Option<std::path::PathBuf> {
+    let candidate = std::env::var_os("SCREENPIPE_QWEN3_ASR_GGUF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            dirs::home_dir().map(|h| h.join(".screenpipe").join("models").join("qwen3-asr"))
+        })?;
+
+    let entries = std::fs::read_dir(&candidate).ok()?;
+    let has_gguf = entries.flatten().any(|entry| {
+        entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    });
+    if has_gguf {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 impl TranscriptionEngine {
     /// Factory that only loads the model needed for the configured engine.
     pub async fn new(
@@ -374,7 +400,12 @@ impl TranscriptionEngine {
                     info!("transcription engine runtime: initializing Qwen3 ASR");
                     #[cfg(target_os = "windows")]
                     const MODEL_NAME: &str = "qwen3-asr-0.6b";
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    const MODEL_NAME: &str = "qwen3-asr-0.6b-ggml-q8";
+                    #[cfg(not(any(
+                        target_os = "windows",
+                        all(target_os = "macos", feature = "metal")
+                    )))]
                     const MODEL_NAME: &str = "qwen3-asr-0.6b-antirez";
                     let load_result = tokio::task::spawn_blocking(|| {
                         #[cfg(all(target_os = "windows", feature = "directml"))]
@@ -391,7 +422,26 @@ impl TranscriptionEngine {
                                 MODEL_NAME, provider,
                             )
                         }
-                        #[cfg(not(all(target_os = "windows", feature = "directml")))]
+                        #[cfg(all(target_os = "macos", feature = "metal"))]
+                        {
+                            if let Some(local_dir) = resolve_local_qwen3_gguf_dir() {
+                                info!(
+                                    "qwen3-asr: loading local GGML (Metal) model from {}",
+                                    local_dir.display()
+                                );
+                                audiopipe::Model::from_dir(&local_dir, "qwen3-asr-ggml")
+                            } else {
+                                info!(
+                                    "qwen3-asr: loading pretrained GGML (Metal) model {}",
+                                    MODEL_NAME
+                                );
+                                audiopipe::Model::from_pretrained_cache_only(MODEL_NAME)
+                            }
+                        }
+                        #[cfg(not(any(
+                            all(target_os = "windows", feature = "directml"),
+                            all(target_os = "macos", feature = "metal")
+                        )))]
                         audiopipe::Model::from_pretrained_cache_only(MODEL_NAME)
                     })
                     .await
